@@ -1,4 +1,4 @@
-//! selfchat-community: community spaces. Phase 2.
+//! selfchat-community: community spaces. Phase 5: Spaces.
 //!
 //! A community server holds its spaces and is the source of truth for them
 //! until mirrors arrive in phase 5. Planned here:
