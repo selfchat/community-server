@@ -1,0 +1,9 @@
+# Secret scan: gitleaks, run by the Security workflow over the whole git
+# history. Allowed here: things that look like keys but aren't, each with a
+# reason.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Crate names in Cargo.lock (e.g. libcrux-secrets)"
+paths = ['''(^|/)Cargo\.lock$''']
