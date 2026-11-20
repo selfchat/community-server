@@ -1,6 +1,6 @@
 ---
 name: naming
-description: The one word selfchat uses for each thing, in both selfchat/app and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, space, room, relay, status, presence, username, account, identity).
+description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, space, room, relay, status, presence, username, account, identity).
 ---
 
 # Naming standard
@@ -10,7 +10,7 @@ repositories: app screens, docs, READMEs, code (types, functions, files,
 crates, tables, commands, env vars), comments, command output, logs,
 issues, pull requests, commits, branch names and release notes.
 
-Keep this file the same in selfchat/app and selfchat/server. To add or
+Keep this file the same in selfchat/client and selfchat/server. To add or
 change a word, change it here in both repositories, in the same pull
 request as the code that needs it.
 
@@ -39,9 +39,9 @@ request as the code that needs it.
 | Write | Means | Never |
 |---|---|---|
 | **selfchat** | The project and the app. Always lower case, even starting a sentence ("selfchat updates itself"). | Selfchat, SelfChat, self chat |
-| **the app** | selfchat on a computer or phone. | the client, the desktop client |
+| **the app** | selfchat on a computer or phone. Its repository is selfchat/client; that's a repository name only. | the client, the desktop client |
 | **selfchat-server** | The server program: one binary and one Docker image (`ghcr.io/selfchat/server`). It runs as a mailbox server, a community server, or both. | the node, the backend, the daemon |
-| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1`, and `server-v0.13.0` in selfchat/releases. | v0.2.1 in prose, server 0.13 |
+| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/server-releases. | v0.2.1 in prose, server 0.13 |
 
 ## People and accounts
 
@@ -198,9 +198,9 @@ word everywhere else, including the comment next to it.
 | `selfchat-node` crate | selfchat/server | mailbox server | rename to `selfchat-mailbox` in one server pull request; the app follows when it next pins the tag |
 | `--mode personal-node`, `SELFCHAT_MODE=personal-node` | selfchat-server | `mailbox` | accept both; show `mailbox` in help and docs |
 | `unpair` (CLI) | selfchat-server | `forget` | add `forget`, keep `unpair` working |
-| `nodes` table, `PersonalNode`, `personal_nodes()` | selfchat/app | mailbox server | rename the type and functions; keep the table name |
-| `LinkCode`, `link` in device code | selfchat/app | device code, add a device | rename in new code |
-| `name` on `Profile` | selfchat/app, selfchat-proto | username | keep the JSON field; rename in new code |
+| `nodes` table, `PersonalNode`, `personal_nodes()` | selfchat/client | mailbox server | rename the type and functions; keep the table name |
+| `LinkCode`, `link` in device code | selfchat/client | device code, add a device | rename in new code |
+| `name` on `Profile` | selfchat/client, selfchat-proto | username | keep the JSON field; rename in new code |
 | `avatar` | everywhere | picture | keep in code; never on screen |
 | `/settings#node` | app links | Mailbox page | keep the link |
 
