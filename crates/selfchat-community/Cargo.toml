@@ -1,6 +1,6 @@
 [package]
 name = "selfchat-community"
-description = "selfchat community server: spaces, rooms, roles, accounts, search, uploads, LiveKit tokens and mirroring"
+description = "selfchat community server: communities, rooms, roles, accounts, search, uploads, LiveKit tokens and mirroring"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

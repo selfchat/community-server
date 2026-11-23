@@ -1,6 +1,6 @@
 ---
 name: naming
-description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, space, room, relay, status, presence, username, account, identity).
+description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, community, room, relay, status, presence, username, account, identity).
 ---
 
 # Naming standard
@@ -77,7 +77,11 @@ request as the code that needs it.
 | **friend link** | The link anyone can use to send you a friend request. | `FriendLink` | invite link, profile link, contact link |
 | **friend code** | The short code you show someone in person so they can add you. | `FriendCode` | invite code, add code, PIN |
 | **Reset my link** | Making old friend links stop working (#90). | `reset_friend_link` | revoke, rotate (on screen) |
-| **invite** | Only for groups and spaces: asking someone to join one. | `invite` | (never for friends; that's a friend request) |
+| **invite token** | The secret in a friend link (`t=`) that a first request sends back. Docs and code only. | `invite`, `invite_token` | link code, key (for this) |
+| **Slow down bots** | The Privacy setting that makes a stranger's first request carry a proof of work. "Proof of work" in docs and code only. | `require_first_contact_work`, `ProofOfWork` | captcha, PoW (on screen), anti-spam |
+| **invite** | Only for groups and communities: asking someone to join one. | `invite` | (never for friends; that's a friend request) |
+| **group invite** | A group someone who isn't your friend added you to, waiting on the Friends page until you **join**, **decline** or **block**. | `invited_by`, `accept_invite`, `decline_invite` | group request, pending group |
+| **Privacy** | The settings page for who can reach you without being your friend: **Friend requests** (Everyone, People in your groups, Nobody), **Messages from anyone**, **Group invites from anyone**. | `PrivacySettings`, `RequestsFrom`, `messages_from_anyone`, `invites_from_anyone` | permissions, DM settings, safety settings |
 
 ## Chats
 
@@ -86,7 +90,7 @@ request as the code that needs it.
 | **chat** | Any conversation. | `chat`, `Chat*` | conversation, thread (we don't have threads) |
 | **direct chat** | A chat between you and one friend. | `direct`, `direct_chat_id`, `ChatKind::Direct` | DM (on screen), private chat, 1:1 |
 | **group** | A chat with several friends, end-to-end encrypted, no server. | `group`, `ChatKind::Group` | group chat, group DM, channel, room |
-| **Direct messages** | The home screen tab that lists your direct chats and groups. The only place the words "direct messages" appear. | `/direct` route | DMs, Inbox, Chats |
+| **Direct messages** | The home tab in the title bar, which lists your direct chats and groups; and, in its chat list, the section and filter for direct chats. Nowhere else. | `/direct` route, `people` filter | DMs, Inbox, Chats, People |
 | **message** | One thing sent in a chat: text, files, or both. | `Message` | post, chat (for one message) |
 | **file** | Anything attached to a message, pictures included. | `attachment`, `blob` (stored bytes) | attachment (on screen), media, upload |
 | **reaction**, **reply**, **forward**, **pin**, **edit** | What you can do to a message. | same words | react-to, quote, share (for forward) |
@@ -96,14 +100,14 @@ request as the code that needs it.
 | **mute** | No notifications from a chat, for a while or for good. | `mute_chat`, `muted_until` | silence, snooze |
 | **Waiting**, **Sent**, **Delivered**, **Read**, **Not sent** | Message ticks. "Sent" also covers a message waiting on their mailbox. | `MessageStatus`; `Stored` shows as Sent | Seen, Received, Queued, Failed |
 
-## Spaces (community servers)
+## Communities (community servers)
 
 | Write | Means | Code | Never |
 |---|---|---|---|
-| **community server** | selfchat-server running spaces for a group of people. | `selfchat-community`, `community` | guild, instance, homeserver, hub |
-| **space** | A community on a community server: its rooms, members and roles. | `Space` | server (for a space), guild, workspace, community (for one space) |
-| **room** | A place to talk inside a space. **Voice room** for voice. | `Room` | channel, chat (for a room) |
-| **role**, **member**, **moderator**, **owner** | People and permissions in a space. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |
+| **community server** | selfchat-server running communities. | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
+| **community** | A place for a group of people on a community server: its rooms, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
+| **room** | A place to talk inside a community. **Voice room** for voice. | `Room` | channel, chat (for a room) |
+| **role**, **member**, **moderator**, **owner** | People and permissions in a community. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |
 
 ## Mailboxes
 
@@ -164,7 +168,7 @@ hold your messages if they offer and you accept.
 | Write | When | Never |
 |---|---|---|
 | **Add** | Putting something on your account or a list: a friend, a device, a mailbox server. | Register, Connect |
-| **New group**, **Create a space** | Making a group or a space. | Start a group, Make a group |
+| **New group**, **Create a community** | Making a group or a community. | Start a group, Make a group |
 | **Remove** | Taking it off the list. Nothing is destroyed. | Delete, Unlink, Unpair |
 | **Delete** | Destroying data for good: messages, files, backups. | Remove, Erase, Purge |
 | **Forget** | Only for a mailbox forgetting one of your devices. | Unpair |
@@ -195,6 +199,7 @@ word everywhere else, including the comment next to it.
 | `selfchat/link/1` | Connection protocol name | add a device | keep |
 | `selfchat/dm/1` | Connection protocol name | device to device | keep |
 | `NodeRequest`, `NodeResponse`, JSON tags | selfchat-proto | mailbox server | keep the JSON; rename the Rust types with a `pub type` alias for the old name |
+| `space` | JSON field of signed events (`selfchat/event/v1`) | community | keep the JSON and the signed text; the Rust field is `community` |
 | `selfchat-node` crate | selfchat/server | mailbox server | rename to `selfchat-mailbox` in one server pull request; the app follows when it next pins the tag |
 | `--mode personal-node`, `SELFCHAT_MODE=personal-node` | selfchat-server | `mailbox` | accept both; show `mailbox` in help and docs |
 | `unpair` (CLI) | selfchat-server | `forget` | add `forget`, keep `unpair` working |
