@@ -108,6 +108,23 @@ request as the code that needs it.
 | **mute** | No notifications from a chat, for a while or for good. | `mute_chat`, `muted_until` | silence, snooze |
 | **Waiting**, **Sent**, **Delivered**, **Read**, **Not sent** | Message ticks. "Sent" also covers a message waiting on their mailbox. | `MessageStatus`; `Stored` shows as Sent | Seen, Received, Queued, Failed |
 
+## Calls
+
+Voice calls between you and one friend, in a direct chat. Groups and
+communities have voice rooms instead.
+
+| Write | Means | Code | Never |
+|---|---|---|---|
+| **call** | A voice call with a friend. The chat's button says **Voice call**; everywhere else it's "call". | `call`, `Call*` | phone call, voice chat, ring (for the call) |
+| **ring** | What your devices do while a friend calls you. Every device of yours that's online rings. | `Ring` | buzz, alert |
+| **answer**, **decline** | Taking a call, or saying no to it. | `answer_call`, `decline_call` | accept, pick up, reject |
+| **hang up** | Ending a call, or giving up while it rings. | `hang_up` | end call, leave, disconnect |
+| **missed call** | A call nobody answered. It shows in the chat for both people. | `CallOutcome::Missed` | unanswered call |
+| **Mute microphone**, **Unmute microphone** | Stopping your voice reaching the call, and letting it through again. Only ever with "microphone": **mute** on its own is for chats. | `microphone` | turn off microphone, mic off, silence |
+| **Turn off sound**, **Turn on sound** | Hearing nothing from a call; your microphone turns off too, and comes back as it was when you turn sound on. Unmuting the microphone turns sound back on. | `deafened`, `set_deafened` | deafen, undeafen, mute speaker |
+| **microphone**, **speaker** | The devices a call uses: the microphone you talk into, and where you hear the call (built-in speakers, headphones or Bluetooth). Picked under **Microphone and speaker** (the arrow next to the microphone button); **Same as the system** follows the computer's own choice. | `microphone`, `speaker`, `CallDevices` | input, output, audio device, mic |
+| **Call details** | The numbers behind a call, for the curious: how it's connected, round trip, jitter, packet loss, sending and receiving rates, levels and codec. Opened from the call bar. | `CallStats`, `call_stats` | stats for nerds, diagnostics, debug info, statistics (on screen) |
+
 ## Communities (community servers)
 
 | Write | Means | Code | Never |
@@ -158,9 +175,9 @@ hold your messages if they offer and you accept.
 | Write | Means | Code | Never |
 |---|---|---|---|
 | **direct** | Devices talking straight to each other. | `direct`, `is_ip` | peer-to-peer (on screen), P2P, local |
-| **relay** | A server that passes encrypted traffic between two devices when they can't connect directly. It can't read anything. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
+| **relay** | A server that passes encrypted traffic (messages, files and calls) between two devices when they can't connect directly. It can't read anything. A call shows **Direct** or **Through a relay**. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
 | **push relay** | The server that wakes phones for new messages. | `selfchat-push-relay` | push server, notification server |
-| **call relay** | The server that passes call audio and video when a direct path fails. | TURN | relay (on its own, for calls) |
+| **call relay** | The server that passes voice room audio and video when a direct path fails. Calls between two devices use the **relay** instead. | TURN | relay (on its own, for voice rooms) |
 | **Connection check** | The settings page that shows what's working. | `connection_check` | diagnostics, network test, health check (on screen) |
 
 ## Backups
