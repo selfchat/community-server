@@ -53,6 +53,7 @@ request as the code that needs it.
 | **friend** | Someone you added, who accepted. | `Contact` with `friend: true` | contact (on screen), buddy, connection |
 | **friend request** | Asking someone to be your friend, until they accept, decline or block. | `request` | invite, message request, connection request |
 | **block** | Nothing from them reaches you; they can't add or message you. | `blocked` | ban, mute (mute is for chats) |
+| **friends of friends** | Someone who shares a friend with you. Their friend request says **who you both know**. | `vouch`, `friends_of_friends` | mutual friends, connections, network |
 | **ignore** | Quieter than block: their messages fold away and don't notify (#94). | `ignored` | hide, mute |
 | **recovery words** | The 24 words that get your account back. | `RecoveryWords`, `words` | recovery phrase, seed, seed phrase, mnemonic, backup words |
 | **safety code** | The short code two friends compare to check it's really them. | `safety_code` | safety number, fingerprint, verification code |
