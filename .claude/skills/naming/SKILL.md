@@ -57,6 +57,13 @@ request as the code that needs it.
 | **recovery words** | The 24 words that get your account back. | `RecoveryWords`, `words` | recovery phrase, seed, seed phrase, mnemonic, backup words |
 | **safety code** | The short code two friends compare to check it's really them. | `safety_code` | safety number, fingerprint, verification code |
 | **identity key** | The key that proves messages come from your account. Shown only under "Show details". | `IdentityId`, `identity` | public key, account key, user id |
+| **replace your recovery words** | Making new words, and with them a new identity key, if someone else may have seen the old ones. Friends and chats stay; the old words stop working. | `replace_recovery_words`, `KeyChange`, `key_change` | rotate, reset words, regenerate, change your key (on screen) |
+| **friend recovery** | Friends you choose each keep a **piece** of your recovery words; enough of them together can help you back in. | `recovery`, `FriendRecovery` | social recovery, guardians, trusted contacts |
+| **piece** | One friend's part of your recovery words, in friend recovery. It opens nothing on its own. | `Share` | share (on screen), shard, fragment, key part |
+| **help link** | What a new device shows so friends can send it their pieces (`selfchat://help/…`). | `HelpRequest` | recovery link, invite |
+| **help code** | The short code a friend compares with you, in person or on a call, before helping. | `HelpRequest::code` | safety code (that's between two friends), PIN, verification code |
+| **app lock** | Your PIN, or the computer's own unlock, to open selfchat on this device. | `AppLock`, `lock` | passcode, screen lock, password |
+| **the computer's own unlock** | What unlocks the app lock instead of the PIN, by its own name: **Windows Hello**, **Touch ID**, **your Mac's password**, **your computer's password** (Linux). | `system_unlock`, `hello` (old field) | biometrics, system auth |
 | **status** | What you choose: **Online**, **Away**, **Do not disturb**, **Invisible**. Also what friends see. | `UserStatus` (what you choose), `Presence` (what friends see) | presence (on screen), availability, state |
 
 ## Devices
