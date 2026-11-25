@@ -1,6 +1,6 @@
 ---
 name: naming
-description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, community, room, relay, status, presence, username, account, identity).
+description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, community, channel, category, relay, status, presence, username, account, identity).
 ---
 
 # Naming standard
@@ -111,7 +111,7 @@ request as the code that needs it.
 ## Calls
 
 Voice calls between you and one friend, in a direct chat. Groups and
-communities have voice rooms instead.
+communities have voice channels instead.
 
 | Write | Means | Code | Never |
 |---|---|---|---|
@@ -122,16 +122,22 @@ communities have voice rooms instead.
 | **missed call** | A call nobody answered. It shows in the chat for both people. | `CallOutcome::Missed` | unanswered call |
 | **Mute microphone**, **Unmute microphone** | Stopping your voice reaching the call, and letting it through again. Only ever with "microphone": **mute** on its own is for chats. | `microphone` | turn off microphone, mic off, silence |
 | **Turn off sound**, **Turn on sound** | Hearing nothing from a call; your microphone turns off too, and comes back as it was when you turn sound on. Unmuting the microphone turns sound back on. | `deafened`, `set_deafened` | deafen, undeafen, mute speaker |
-| **microphone**, **speaker** | The devices a call uses: the microphone you talk into, and where you hear the call (built-in speakers, headphones or Bluetooth). Picked under **Microphone and speaker** (the arrow next to the microphone button); **Same as the system** follows the computer's own choice. | `microphone`, `speaker`, `CallDevices` | input, output, audio device, mic |
-| **Call details** | The numbers behind a call, for the curious: how it's connected, round trip, jitter, packet loss, sending and receiving rates, levels and codec. Opened from the call bar. | `CallStats`, `call_stats` | stats for nerds, diagnostics, debug info, statistics (on screen) |
+| **microphone**, **speaker** | The devices a call uses: the microphone you talk into, and where you hear the call (built-in speakers, headphones or Bluetooth). Picked in **Settings › Voice and video**, or from the arrows next to the call's buttons; **Same as the system** follows the computer's own choice. | `microphone`, `speaker`, `CallDevices` | input, output, audio device, mic |
+| **Call details** | The numbers behind a call, for the curious: how it's connected, round trip, jitter, packet loss, sending and receiving rates, levels, codec, the path's networks and the safety codes to compare. Opened from the call bar. | `CallStats`, `call_stats` | stats for nerds, diagnostics, debug info, statistics (on screen) |
+| **push to talk** | Your voice is sent only while you hold a key you choose. | `PushToTalk`, `talk`, `ptt` (sound names) | hold to talk, PTT (on screen) |
+| **voice activity** | Your voice is sent while you're talking: louder than the **sensitivity**, which is automatic unless you set it. | `VoiceActivity`, `sensitivity_db` | voice detection, VAD, input sensitivity, input mode (on screen: **Send your voice**) |
+| **noise suppression**, **echo cancellation**, **automatic gain control** | What selfchat does to your microphone's sound, each its own switch; together, **sound processing**. | `Processing` | noise cancelling, noise reduction, AEC, AGC (on screen) |
+| **microphone test**, **Hear yourself** | Trying your microphone outside a call: a level meter, and your own voice played back. | `MicTest` | mic check, loopback, monitoring |
+| **Reconnecting…** | A call whose connection dropped, while selfchat gets it back. If it can't, the call ends as dropped. | `reconnecting`, `reconnected` | rejoining, retrying |
 
 ## Communities (community servers)
 
 | Write | Means | Code | Never |
 |---|---|---|---|
 | **community server** | selfchat-server running communities. | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
-| **community** | A place for a group of people on a community server: its rooms, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
-| **room** | A place to talk inside a community. **Voice room** for voice. | `Room` | channel, chat (for a room) |
+| **community** | A place for a group of people on a community server: its channels, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
+| **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
+| **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
 | **role**, **member**, **moderator**, **owner** | People and permissions in a community. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |
 
 ## Mailboxes
@@ -177,7 +183,7 @@ hold your messages if they offer and you accept.
 | **direct** | Devices talking straight to each other. | `direct`, `is_ip` | peer-to-peer (on screen), P2P, local |
 | **relay** | A server that passes encrypted traffic (messages, files and calls) between two devices when they can't connect directly. It can't read anything. A call shows **Direct** or **Through a relay**. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
 | **push relay** | The server that wakes phones for new messages. | `selfchat-push-relay` | push server, notification server |
-| **call relay** | The server that passes voice room audio and video when a direct path fails. Calls between two devices use the **relay** instead. | TURN | relay (on its own, for voice rooms) |
+| **call relay** | The server that passes voice channel audio and video when a direct path fails. Calls between two devices use the **relay** instead. | TURN | relay (on its own, for voice channels) |
 | **Connection check** | The settings page that shows what's working. | `connection_check` | diagnostics, network test, health check (on screen) |
 
 ## Backups
@@ -187,6 +193,10 @@ hold your messages if they offer and you accept.
 | **backup** (noun), **back up** (verb) | A copy of your chats and friends, locked with your recovery words. | `backup` | backup (as a verb), export (on screen), snapshot |
 | **backup file** | A backup you save yourself ("Save a backup file"). | `export_backup` | export, archive |
 | **mailbox backup** | The backup your mailbox server keeps each day. | `backup` on the server | cloud backup, server backup |
+| **backup storage** | A place your backups go: your mailbox servers, and storage you add ("Add backup storage"), such as S3-compatible storage, Google Drive or OneDrive. Its **keys** stay on the device they're typed on. | `BackupStorage`, `backup_storage` | backup destination, backup target, remote, cloud backup, cloud storage, backup location, credentials (on screen) |
+| **Google Drive**, **OneDrive** | Backup storage you sign in to with your own app. Product names, fine on screen, as are **Google** and **Microsoft** for the accounts. Your app is a **Google project** with an **OAuth client**, or a Microsoft **app registration**; its **Client ID** and **Client secret** (Google), or **Application (client) ID** (Microsoft), keep their own labels. | `GoogleDrive`, `OneDrive`, `SignInClient` | cloud account, linked account, API keys |
+| **Sign in**, **Sign in again**, **Disconnect** | For storage you sign in to. **Sign in again** when the account ended the sign-in. **Disconnect** takes the sign-in off this device only; **Remove** takes the storage off all your devices. Neither deletes backups. | `BackupSignIn`, `sign_in`, `disconnect_backup_storage` | log in, link, authorize, connect, sign out (as the button) |
+| **When to back up** | Each storage's choice: every hour, every 6 hours, every day, every week, **Keep in sync** (soon after something changes) or **Only when I ask**. | `BackupSchedule` | frequency, live backup, continuous backup, manual backup |
 
 ## Words for actions
 
@@ -208,8 +218,8 @@ The page names, in sidebar order. Code ids in brackets; links use
 
 - You: **Profile** (`profile`), **Recovery words** (`recovery`), **Your devices** (`devices`)
 - Privacy and safety: **Privacy** (`privacy`, with sub-pages, #94), **Blocked and ignored** (`blocked`; "Blocked people" until #94)
-- Messages: **Sounds** (`sounds`), **Files** (`media`)
-- Mailbox and backups: **Mailbox** (`node`, one sub-page per mailbox), **Backups** (`backups`), **Connection check** (`connection`)
+- Messages: **Sounds** (`sounds`), **Voice and video** (`voice`), **Files** (`media`)
+- Mailbox and backups: **Mailbox** (`node`, one sub-page per mailbox, and **Hold messages for friends** at `node/friends`), **Backups** (`backups`), **Connection check** (`connection`)
 - This device: **Running in the background** (`background`), **Storage** (`storage`), **Appearance** (`appearance`), **About and updates** (`about`)
 
 ## Old names kept for compatibility
