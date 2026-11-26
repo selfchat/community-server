@@ -41,7 +41,8 @@ code that needs it.
 |---|---|---|
 | **selfchat** | The project and the app. Always lower case, even starting a sentence ("selfchat updates itself"). | Selfchat, SelfChat, self chat |
 | **the app** | selfchat on a computer or phone. Its repository is selfchat/client; that's a repository name only. | the client, the desktop client |
-| **selfchat-server** | The server program: one binary and one Docker image (`ghcr.io/selfchat/server`). It runs as a mailbox server, a community server, or both. | the node, the backend, the daemon |
+| **selfchat-server** | The mailbox server program: one binary and one Docker image (`ghcr.io/selfchat/server`), from selfchat/server. | the node, the backend, the daemon |
+| **selfchat-community** | The community server program: its own binary and Docker image (`ghcr.io/selfchat/community`), from selfchat/community. Run it beside a mailbox server for both. | community mode, the community backend |
 | **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/server-releases. | v0.2.1 in prose, server 0.13 |
 
 ## People and accounts
@@ -142,6 +143,7 @@ communities have voice channels instead.
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
 | **role**, **member**, **moderator**, **owner** | People and permissions in a community. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |
+| **owner link** | The link `selfchat-community owner-link` shows (or the server prints in its logs on first start) to paste into the app. Whoever opens it first creates a community on that server and becomes its owner. It works once, for an hour. | `OwnerLink`; the secret in it is the **owner token** (docs and code only) | setup link, admin link, claim link, invite (that's for joining) |
 
 ## Mailboxes
 
