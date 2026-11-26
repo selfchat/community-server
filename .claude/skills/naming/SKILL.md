@@ -50,6 +50,8 @@ request as the code that needs it.
 | **account** | You on selfchat: your identity, friends and chats, on all your devices. | `identity` (the key), `Profile` (your details) | profile (for the whole account), user |
 | **username** | The name friends see for you. Anyone can pick any username; it isn't unique. | `name` on `Profile` and `Contact` (old) → `username` in new code | name (on its own), display name, nickname, handle |
 | **picture** | Your profile picture. | `avatar` | avatar (on screen), photo, icon |
+| **name colour** | The colour friends see your username in, picked in Settings › Profile and sent with your profile. Each app makes it readable on its own theme. | `name_color`, `nameColor` (wire) | username colour, display colour, role colour (that's a community's) |
+| **My messages colour** | A colour for your own messages in chats, on this device only (Settings › Appearance). | `my_messages_color` | bubble colour, chat colour, accent, theme colour |
 | **friend** | Someone you added, who accepted. | `Contact` with `friend: true` | contact (on screen), buddy, connection |
 | **friend request** | Asking someone to be your friend, until they accept, decline or block. | `request` | invite, message request, connection request |
 | **block** | Nothing from them reaches you; they can't add or message you. | `blocked` | ban, mute (mute is for chats) |
@@ -89,7 +91,7 @@ request as the code that needs it.
 | **Slow down bots** | The Privacy setting that makes a stranger's first request carry a proof of work. "Proof of work" in docs and code only. | `require_first_contact_work`, `ProofOfWork` | captcha, PoW (on screen), anti-spam |
 | **invite** | Only for groups and communities: asking someone to join one. | `invite` | (never for friends; that's a friend request) |
 | **group invite** | A group someone who isn't your friend added you to, waiting on the Friends page until you **join**, **decline** or **block**. | `invited_by`, `accept_invite`, `decline_invite` | group request, pending group |
-| **Privacy** | The settings page for who can reach you without being your friend: **Friend requests** (Everyone, People in your groups, Nobody), **Messages from anyone**, **Group invites from anyone**. | `PrivacySettings`, `RequestsFrom`, `messages_from_anyone`, `invites_from_anyone` | permissions, DM settings, safety settings |
+| **Privacy** | The settings page for who can reach you and what they see, with five pages: **Friend requests** (switches: anyone with your link or code, friends of friends, people in your groups), **Direct messages** (messages from people who aren't your friends: on, as a request, off), **Who sees your profile**, **Pictures and files** (show, blur until clicked, don't download), **Online and typing**. | `PrivacySettings`, `RequestSwitches`, `MessagesFrom`, `ProfileTo`, `MediaRule`, `OnlineTo`, `invites_from_anyone` | permissions, DM settings, safety settings |
 
 ## Chats
 
@@ -181,7 +183,7 @@ hold your messages if they offer and you accept.
 | Write | Means | Code | Never |
 |---|---|---|---|
 | **direct** | Devices talking straight to each other. | `direct`, `is_ip` | peer-to-peer (on screen), P2P, local |
-| **relay** | A server that passes encrypted traffic (messages, files and calls) between two devices when they can't connect directly. It can't read anything. A call shows **Direct** or **Through a relay**. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
+| **relay** | A server that passes encrypted traffic (messages, files and calls) between two devices when they can't connect directly. It can't read anything. A call shows **Direct** or **Through a relay**; a chat's header also says **Through their mailbox** when your devices can't connect. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
 | **push relay** | The server that wakes phones for new messages. | `selfchat-push-relay` | push server, notification server |
 | **call relay** | The server that passes voice channel audio and video when a direct path fails. Calls between two devices use the **relay** instead. | TURN | relay (on its own, for voice channels) |
 | **Connection check** | The settings page that shows what's working. | `connection_check` | diagnostics, network test, health check (on screen) |
