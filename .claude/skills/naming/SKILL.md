@@ -1,18 +1,19 @@
 ---
 name: naming
-description: The one word selfchat uses for each thing, in both selfchat/client and selfchat/server - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, community, channel, category, relay, status, presence, username, account, identity).
+description: The one word selfchat uses for each thing, in every selfchat repository - app text, docs, code, command output, logs, issues, pull requests and release notes. Use before naming or describing anything - a setting, a screen, a type, a function, a command, an env var, a doc - and when a word in the project looks inconsistent (mailbox, mailbox server, personal node, built-in mailbox, friend code, device code, pairing link, setup command, direct chat, group, community, channel, category, relay, status, presence, username, account, identity).
 ---
 
 # Naming standard
 
-Every idea in selfchat has **one** word. Use it everywhere, in both
-repositories: app screens, docs, READMEs, code (types, functions, files,
+Every idea in selfchat has **one** word. Use it everywhere, in every
+repository: app screens, docs, READMEs, code (types, functions, files,
 crates, tables, commands, env vars), comments, command output, logs,
 issues, pull requests, commits, branch names and release notes.
 
-Keep this file the same in selfchat/client and selfchat/server. To add or
-change a word, change it here in both repositories, in the same pull
-request as the code that needs it.
+Keep this file the same in every selfchat repository (selfchat/client,
+selfchat/proto, selfchat/server, selfchat/community, selfchat/gif-relay).
+To add or change a word, change it here in all of them, alongside the
+code that needs it.
 
 ## Rules
 
@@ -136,7 +137,7 @@ communities have voice channels instead.
 
 | Write | Means | Code | Never |
 |---|---|---|---|
-| **community server** | selfchat-server running communities. | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
+| **community server** | The server that runs communities (selfchat/community). | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
 | **community** | A place for a group of people on a community server: its channels, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
@@ -185,6 +186,7 @@ hold your messages if they offer and you accept.
 | **direct** | Devices talking straight to each other. | `direct`, `is_ip` | peer-to-peer (on screen), P2P, local |
 | **relay** | A server that passes encrypted traffic (messages, files and calls) between two devices when they can't connect directly. It can't read anything. A call shows **Direct** or **Through a relay**; a chat's header also says **Through their mailbox** when your devices can't connect. | iroh relay, `relay` | mailbox, proxy, TURN (that's a call relay) |
 | **push relay** | The server that wakes phones for new messages. | `selfchat-push-relay` | push server, notification server |
+| **GIF relay** | A server that searches GIFs for apps without a key of their own, so the GIF service never sees who's searching (selfchat/gif-relay). selfchat runs one; anyone can run their own. | `selfchat-gif-relay`, `gif_relay` | GIF proxy, GIF server, relay (on its own, for GIFs) |
 | **call relay** | The server that passes voice channel audio and video when a direct path fails. Calls between two devices use the **relay** instead. | TURN | relay (on its own, for voice channels) |
 | **Connection check** | The settings page that shows what's working. | `connection_check` | diagnostics, network test, health check (on screen) |
 

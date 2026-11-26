@@ -1,0 +1,85 @@
+name: Security
+
+# Known vulnerabilities in dependencies, secrets in the code (its whole
+# history), and risky code. On every pull request (docs included, so a key
+# pasted into a doc is still caught), on main, and weekly, since new
+# advisories appear for code that hasn't changed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+# A new push to a pull request cancels its run still in progress.
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# On the machine CI_RUNNER names while the repository is private, and on
+# GitHub's runners once it's public or for forks (see ci.yml).
+jobs:
+  dependencies:
+    name: Dependency audit
+    runs-on: ${{ (github.event.pull_request.head.repo.fork || !github.event.repository.private) && 'ubuntu-latest' || fromJSON(vars.CI_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # GitHub's image has Rust; a machine of our own may not.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # RustSec advisories for everything in Cargo.lock. Allowed advisories,
+      # each with a reason and an issue, are in .cargo/audit.toml.
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-audit@0.22
+      - run: cargo audit
+
+  secrets:
+    name: Secret scan
+    runs-on: ${{ (github.event.pull_request.head.repo.fork || !github.event.repository.private) && 'ubuntu-latest' || fromJSON(vars.CI_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x64; sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
+            aarch64) arch=arm64; sum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;;
+            *) echo "no gitleaks for $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${arch}.tar.gz"
+          echo "$sum  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+      # Every commit, so a key that was committed and later removed still shows.
+      - run: ./gitleaks git . --config .gitleaks.toml --redact --no-banner
+
+  code:
+    name: Code scan
+    runs-on: ${{ (github.event.pull_request.head.repo.fork || !github.event.repository.private) && 'ubuntu-latest' || fromJSON(vars.CI_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # In a fresh venv: a runner of our own keeps Python's packages between
+      # jobs, and a stale copy there would be used instead.
+      - name: Install Semgrep
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/python" -m pip install --quiet semgrep==1.183.0
+          echo "$RUNNER_TEMP/semgrep/bin" >> "$GITHUB_PATH"
+      # Semgrep's open rules for common mistakes, keys in code, Rust,
+      # Dockerfiles and GitHub Actions (e.g. actions not pinned to a commit).
+      # Fails on anything it finds; a false alarm gets a `nosemgrep` comment
+      # saying why.
+      - run: >-
+          semgrep scan --metrics=off --error
+          --config p/default --config p/secrets --config p/rust
+          --config p/dockerfile --config p/github-actions
+          --exclude target --exclude .claude

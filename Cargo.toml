@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+# The shared protocol, from selfchat/proto by tag (see CONTRIBUTING.md).
+selfchat-proto = { git = "https://github.com/selfchat/proto", tag = "v0.26.0" }
+serde = { version = "1", features = ["derive"] }

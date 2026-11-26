@@ -1,0 +1,6 @@
+# Dependency audit (RustSec): `cargo audit`, run by the Security workflow.
+# Every advisory allowed here needs a reason and an issue to remove it.
+[advisories]
+ignore = []
+# "Unmaintained" notices are shown but don't fail the check.
+informational_warnings = ["unmaintained", "unsound", "notice"]
