@@ -1,5 +1,5 @@
 # The published image (ghcr.io/selfchat/community), built by
-# selfchat/server-releases (its community release workflow) from the static binaries it just made, for
+# selfchat/community-releases from the static binaries it just made, for
 # x86-64 and ARM64. To build from source instead, use deploy/Dockerfile.
 
 FROM debian:bookworm-slim
