@@ -93,6 +93,7 @@ code that needs it.
 | **invite** | Only for groups and communities: asking someone to join one. | `invite` | (never for friends; that's a friend request) |
 | **group invite** | A group someone who isn't your friend added you to, waiting on the Friends page until you **join**, **decline** or **block**. | `invited_by`, `accept_invite`, `decline_invite` | group request, pending group |
 | **Privacy** | The settings page for who can reach you and what they see, with five pages: **Friend requests** (switches: anyone with your link or code, friends of friends, people in your groups), **Direct messages** (messages from people who aren't your friends: on, as a request, off), **Who sees your profile**, **Pictures and files** (show, blur until clicked, don't download), **Online and typing**. | `PrivacySettings`, `RequestSwitches`, `MessagesFrom`, `ProfileTo`, `MediaRule`, `OnlineTo`, `invites_from_anyone` | permissions, DM settings, safety settings |
+| **trusted website** | A website whose links open straight away. Links to any other website ask first ("Open this link?") and show where they really go. Kept on each device; **Forget trusted websites** in Privacy clears them. | `trustedSites`, `openLink`, `LinkCheckDialog` | allowlist, safe list, whitelist, domain (on screen) |
 
 ## Chats
 
