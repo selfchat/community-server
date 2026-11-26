@@ -15,7 +15,8 @@ use qrcode::QrCode;
 use selfchat_community::db::{meta, Db};
 use selfchat_community::endpoint::{id_string, CommunityEndpoint, EndpointConfig};
 use selfchat_community::key;
-use selfchat_community::owner_link::OwnerLink;
+use selfchat_community::serve::Server;
+use selfchat_proto::community::OwnerLink;
 
 /// How long an owner link works.
 const OWNER_LINK_VALID: Duration = Duration::from_secs(60 * 60);
@@ -112,7 +113,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<()> {
         relays: !args.no_relays,
         ..Default::default()
     };
-    let endpoint = CommunityEndpoint::start(key, db.clone(), cfg).await?;
+    let endpoint = CommunityEndpoint::start(key, Arc::new(Server::new(db.clone())), cfg).await?;
 
     // On first start, print an owner link in the logs, so whoever started
     // the server can create the first community without running a command.
@@ -173,7 +174,6 @@ async fn print_owner_link(db: &Db, server: String, relay: Option<String>) -> Res
     println!("{qr}");
     println!("Or paste this link:\n  {link}\n");
     println!("It works once, for the next hour. Run `selfchat-community owner-link` for another.");
-    println!("Creating a community from it arrives in a later version of the app.\n");
     Ok(())
 }
 
@@ -198,6 +198,12 @@ async fn status(cli: &Cli) -> Result<()> {
         None => println!("Database: PostgreSQL, {size}"),
     }
     println!("Key: {}", key::path(&cli.data_dir).display());
+    match db.counts().await {
+        Ok((communities, members)) => {
+            println!("Communities: {communities}, with {members} people in them")
+        }
+        Err(_) => println!("Communities: couldn't count them"),
+    }
     println!("Owner links waiting: {}", db.owner_tokens_waiting().await?);
     db.close().await;
     Ok(())

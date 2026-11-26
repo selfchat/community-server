@@ -5,9 +5,8 @@
 //! when it can, through a relay when it can't, encrypted either way. So a
 //! server behind a home router needs no domain, certificate or open port.
 //!
-//! It answers on [`ALPN`]. The requests and live events the app and the
-//! server exchange arrive with live updates; until then a connection is
-//! accepted and closed with [`NOT_READY`].
+//! It answers on [`ALPN`] ([`selfchat_proto::community`]); [`crate::serve`]
+//! serves each connection.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,14 +19,10 @@ use selfchat_proto::identity::IdentityId;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::db::{meta, Db};
+use crate::db::meta;
+use crate::serve::{self, Server};
 
-/// The connection protocol between the app and a community server. Moves
-/// to selfchat-proto with the requests and events it carries.
-pub const ALPN: &[u8] = b"selfchat/community/1";
-
-/// Close code: this server doesn't serve requests yet.
-pub const NOT_READY: u32 = 1;
+pub use selfchat_proto::community::ALPN;
 
 /// Connections served at once; more are refused rather than queued.
 const MAX_CONNECTIONS: usize = 1024;
@@ -68,7 +63,11 @@ pub struct CommunityEndpoint {
 }
 
 impl CommunityEndpoint {
-    pub async fn start(key: SecretKey, db: Arc<Db>, cfg: EndpointConfig) -> anyhow::Result<Self> {
+    pub async fn start(
+        key: SecretKey,
+        server: Arc<Server>,
+        cfg: EndpointConfig,
+    ) -> anyhow::Result<Self> {
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(key)
             .alpns(vec![ALPN.to_vec()])
@@ -88,10 +87,11 @@ impl CommunityEndpoint {
         }
         let endpoint = builder.bind().await?;
         let id = id_string(&endpoint.id());
+        let db = server.db.clone();
         db.set_meta(meta::SERVER_ID, &id).await?;
         tracing::info!(server_id = %id, "community server reachable over iroh");
 
-        let mut tasks = vec![tokio::spawn(accept_loop(endpoint.clone()))];
+        let mut tasks = vec![tokio::spawn(accept_loop(endpoint.clone(), server))];
         // Keep the current relay in meta, so owner links (and later invite
         // links) name it and the app's first connection is quick.
         if cfg.relays {
@@ -134,13 +134,14 @@ impl CommunityEndpoint {
     }
 }
 
-async fn accept_loop(endpoint: Endpoint) {
+async fn accept_loop(endpoint: Endpoint, server: Arc<Server>) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     while let Some(incoming) = endpoint.accept().await {
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
+        let server = server.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
@@ -148,10 +149,7 @@ async fn accept_loop(endpoint: Endpoint) {
                 Ok(Err(e)) => return tracing::debug!(error = %e, "incoming connection failed"),
                 Err(_) => return,
             };
-            conn.close(
-                NOT_READY.into(),
-                b"this community server doesn't serve requests yet",
-            );
+            serve::connection(conn, server).await;
         });
     }
 }

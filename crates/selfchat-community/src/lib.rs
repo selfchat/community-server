@@ -16,22 +16,24 @@
 //! - the server's key, kept in its data folder ([`key`])
 //! - storage in SQLite, or PostgreSQL for large communities ([`db`])
 //! - the iroh endpoint the app reaches it on ([`endpoint`])
-//! - the owner link that makes someone the owner of the first community
-//!   ([`owner_link`])
-//! - the shapes communities, channels and categories build on ([`Community`],
-//!   [`Channel`], [`Category`])
+//! - communities, channels, categories, messages, members and invites, and
+//!   every change as a numbered event ([`store`])
+//! - signing in with a selfchat identity, answering requests and the live
+//!   event stream ([`serve`]), over one in-process broadcast ([`hub`])
+//! - owner links ([`selfchat_proto::community::OwnerLink`]) that make
+//!   someone the owner of a new community
 //!
-//! Still to come (selfchat/client#177 has the whole plan): communities and
-//! channels, signing in and invites, roles, live updates, signed history
-//! ([`selfchat_proto::event`]), uploads and voice channels.
+//! The protocol is [`selfchat_proto::community`]. Still to come
+//! (selfchat/client#177 has the whole plan): roles beyond owner, moderator
+//! and member, signed history ([`selfchat_proto::event`]), uploads and
+//! voice channels.
 
 pub mod db;
 pub mod endpoint;
+pub mod hub;
 pub mod key;
-pub mod owner_link;
-mod types;
-
-pub use types::{Category, Channel, ChannelKind, Community};
+pub mod serve;
+pub mod store;
 
 /// Seconds since the epoch.
 pub fn now() -> i64 {
