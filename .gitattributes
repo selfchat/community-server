@@ -1,0 +1,27 @@
+# Text is stored with Unix line endings, whatever the computer, so diffs
+# stay clean on Windows, macOS and Linux. Git converts on checkout as each
+# person's settings ask.
+* text=auto eol=lf
+
+# Windows scripts keep Windows line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Never touched as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.mp3 binary
+*.mp4 binary
+*.wav binary
+*.zip binary
+*.pdf binary
