@@ -1,0 +1,39 @@
+# selfchat community server. No ports, domain or web server needed.
+#
+#   GH_TOKEN=$(gh auth token) docker compose up -d --build
+#   docker compose logs selfchat-community        (the first owner link)
+#   docker compose exec selfchat-community selfchat-community owner-link
+#
+# For PostgreSQL instead of SQLite, add docker-compose.postgres.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+
+services:
+  selfchat-community:
+    image: ghcr.io/selfchat/community:latest
+    # Until the image is published, it's built from this checkout. The
+    # build fetches selfchat/proto (private for now) with a GitHub token
+    # that can read it: GH_TOKEN=$(gh auth token) docker compose up -d --build
+    # The token doesn't stay in the image.
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      secrets: [github_token]
+    container_name: selfchat-community
+    restart: unless-stopped
+    # The machine's own network, so apps on the same network find the
+    # server by themselves and connect directly at once, instead of through
+    # a relay first. The server only connects out, so nothing is opened.
+    network_mode: host
+    environment:
+      # More detail in the logs: RUST_LOG=debug in a .env file next to this one.
+      RUST_LOG: ${RUST_LOG:-}
+    volumes:
+      # The server's key and the SQLite database: back this up.
+      - selfchat-community-data:/var/lib/selfchat-community
+
+volumes:
+  selfchat-community-data:
+
+secrets:
+  github_token:
+    environment: GH_TOKEN
