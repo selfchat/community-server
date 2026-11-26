@@ -8,9 +8,9 @@ Everything a community has is stored on its server. Channel messages aren't
 end-to-end encrypted: whoever runs the server can read them. Direct chats
 and groups never go through a community server.
 
-> **Not ready for people yet.** The server starts, keeps its key, is
-> reachable by it, and makes owner links. Creating communities, channels
-> and signing in arrive next, and the app can't open an owner link yet.
+> **Not ready for people yet.** The server holds communities, channels,
+> messages and invites, and speaks the community protocol
+> (`selfchat_proto::community`), but the app can't connect to it yet.
 
 ## 1. Start it
 
@@ -21,7 +21,8 @@ cd deploy
 GH_TOKEN=$(gh auth token) docker compose up -d --build
 ```
 
-The image isn't published yet, so Compose builds it. The build fetches
+Each release publishes the image (`ghcr.io/selfchat/community`); until
+the first one, Compose builds it. The build fetches
 the protocol from selfchat/proto, private for now, with a GitHub token
 that can read it. The token is used during that one step and doesn't stay
 in the image. With `docker build` you can use your SSH agent instead:
@@ -51,8 +52,9 @@ docker compose exec selfchat-community selfchat-community owner-link
 docker compose exec selfchat-community selfchat-community status
 ```
 
-shows the server's id, its relay, the database and its size, and the owner
-links still waiting.
+shows the server's id, its relay, the database and its size, how many
+communities it holds and people are in them, and the owner links still
+waiting.
 
 ## PostgreSQL for a large community
 

@@ -13,14 +13,20 @@ without.
   the server can read them, and the app says so.
 
 It's being built in Phase 5: Communities (the plan is selfchat/client#177).
-For now the server starts, keeps its key, is reachable by it, and makes
-owner links; communities, channels and signing in come next.
+The server holds communities, channels, categories, messages, members and
+invites, signs people in with their selfchat identity, and sends changes
+live, over the community protocol (`selfchat_proto::community`). The app
+connecting to it, roles, signed history, uploads and voice channels come
+next.
 
 ```sh
 selfchat-community run          # start the server
 selfchat-community owner-link   # a link to create a community and own it
 selfchat-community status       # what it holds
 ```
+
+Pushing a `v*` tag publishes a release and the Docker image
+`ghcr.io/selfchat/community` (`.github/workflows/release.yml`).
 
 To run one with Docker, see [docs/docker.md](docs/docker.md).
 
@@ -42,8 +48,9 @@ cargo run -p selfchat-community -- run --data-dir ./data
 cargo needs read access to it: with `CARGO_NET_GIT_FETCH_WITH_CLI=true`,
 cargo uses git and your usual GitHub sign-in.
 
-To run the database tests against PostgreSQL too, point
-`SELFCHAT_TEST_POSTGRES_URL` at an empty database:
+To run the tests against PostgreSQL too, point `SELFCHAT_TEST_POSTGRES_URL`
+at a PostgreSQL server; the end-to-end tests make a database of their own
+for each test, so the user needs to be allowed to create databases:
 
 ```sh
 docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
