@@ -14,18 +14,36 @@ and groups never go through a community server.
 
 ## 1. Start it
 
-From a checkout of this repository:
+Download `docker-compose.yml` from the newest `community-v…` release on
+[selfchat/server-releases](https://github.com/selfchat/server-releases/releases),
+then, in the same folder:
+
+```sh
+docker compose up -d
+```
+
+That pulls `ghcr.io/selfchat/community` (x86-64 and ARM64) and keeps the
+server running after restarts. Or, without Compose:
+
+```sh
+docker run -d --name selfchat-community --restart unless-stopped --network host \
+  -v selfchat-community-data:/var/lib/selfchat-community ghcr.io/selfchat/community:latest
+```
+
+### From a checkout
+
+To try changes before they're released, build the image from a checkout of
+selfchat/community instead of pulling it:
 
 ```sh
 cd deploy
-GH_TOKEN=$(gh auth token) docker compose up -d --build
+GH_TOKEN=$(gh auth token) docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-Each release publishes the image (`ghcr.io/selfchat/community`); until
-the first one, Compose builds it. The build fetches
-the protocol from selfchat/proto, private for now, with a GitHub token
-that can read it. The token is used during that one step and doesn't stay
-in the image. With `docker build` you can use your SSH agent instead:
+The build fetches the protocol from selfchat/proto, private for now, with a
+GitHub token that can read it. The token is used during that one step and
+doesn't stay in the image. With `docker build` you can use your SSH agent
+instead:
 
 ```sh
 docker build --ssh default -f deploy/Dockerfile -t ghcr.io/selfchat/community .

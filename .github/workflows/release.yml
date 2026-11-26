@@ -1,21 +1,21 @@
 name: Release
 
-# A v* tag publishes the community server: a GitHub release, and the
-# Docker image ghcr.io/selfchat/community for x86-64 and ARM64, tagged
-# with the version and "latest". The app's Create a community › Your own
-# server shows commands that use "latest".
+# A v* tag makes a GitHub release here, and publishes the community server
+# through selfchat/server-releases (public): its static Linux binaries
+# and the Docker image ghcr.io/selfchat/community, which the app's Create a
+# community › Your own server commands use.
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
-  packages: write
 
-# These jobs can publish. They run on GitHub's runners, or the runner the
-# RELEASE_RUNNER variable names. Once the repository is public, pull
-# request checks move to GitHub's runners by themselves (ci.yml), so pull
-# request code never runs where releases do.
+# These jobs hold the deploy key for selfchat/server-releases. They run
+# on GitHub's runners, or the runner the RELEASE_RUNNER variable names.
+# Once this repository is public, pull request checks move to GitHub's
+# runners by themselves (ci.yml), so pull request code never runs where
+# releases do.
 jobs:
   release:
     name: GitHub release
@@ -28,44 +28,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  image:
-    name: Docker image
+  # The public download (this repository is private): a community-vX.Y.Z
+  # tag pushed to selfchat/server-releases, whose community release workflow
+  # builds this version on its free runners and publishes the binaries,
+  # the deploy files and the image. Pushed with a deploy key that can only
+  # write to selfchat/server-releases (SERVER_RELEASES_DEPLOY_KEY),
+  # kept in the job's temp folder.
+  #
+  # By hand, when this job can't run: push the same tag to
+  # selfchat/server-releases, or run its "Community release" workflow
+  # with it.
+  public:
+    name: Publish to selfchat/server-releases
     runs-on: ${{ fromJSON(vars.RELEASE_RUNNER || '"ubuntu-latest"') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The build fetches the private selfchat/proto over SSH: the read-only
-      # deploy key goes into an agent for this job only, and the Dockerfile
-      # borrows it (--ssh). Nothing of it stays in the image.
-      - name: Read access to selfchat/proto
+      - name: Push the community tag to selfchat/server-releases
         env:
-          KEY: ${{ secrets.PROTO_DEPLOY_KEY }}
+          DEPLOY_KEY: ${{ secrets.SERVER_RELEASES_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          eval "$(ssh-agent -s)"
-          printf '%s\n' "$KEY" | ssh-add -
-          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
-          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          ssh: default=${{ env.SSH_AUTH_SOCK }}
-          push: true
-          tags: |
-            ghcr.io/selfchat/community:${{ github.ref_name }}
-            ghcr.io/selfchat/community:latest
-          labels: |
-            org.opencontainers.image.source=https://github.com/selfchat/community
-            org.opencontainers.image.description=selfchat community server
-            org.opencontainers.image.licenses=AGPL-3.0-or-later
-      - name: Forget the deploy key
-        if: always()
-        run: ssh-agent -k || true
+          tag="community-$GITHUB_REF_NAME"
+          key="$RUNNER_TEMP/server-releases-key"
+          # Gone even if a later line fails: the runner may be a machine of ours.
+          trap 'rm -f "$key"' EXIT
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          # GitHub's published SSH host key, not whatever answers.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:selfchat/server-releases.git "$RUNNER_TEMP/server-releases"
+          cd "$RUNNER_TEMP/server-releases"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "selfchat-community ${GITHUB_REF_NAME#v}"
+          git push origin "$tag"
+          echo "Publishing $tag: https://github.com/selfchat/server-releases/actions"

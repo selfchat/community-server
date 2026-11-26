@@ -25,8 +25,11 @@ selfchat-community owner-link   # a link to create a community and own it
 selfchat-community status       # what it holds
 ```
 
-Pushing a `v*` tag publishes a release and the Docker image
-`ghcr.io/selfchat/community` (`.github/workflows/release.yml`).
+Pushing a `v*` tag publishes a release: the static Linux binaries and the
+Docker image `ghcr.io/selfchat/community` are built and published by
+[selfchat/server-releases](https://github.com/selfchat/server-releases), as
+`community-vX.Y.Z` releases (`.github/workflows/release.yml` pushes the tag
+there).
 
 To run one with Docker, see [docs/docker.md](docs/docker.md).
 
