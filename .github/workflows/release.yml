@@ -1,0 +1,71 @@
+name: Release
+
+# A v* tag publishes the community server: a GitHub release, and the
+# Docker image ghcr.io/selfchat/community for x86-64 and ARM64, tagged
+# with the version and "latest". The app's Create a community › Your own
+# server shows commands that use "latest".
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+# These jobs can publish. They run on GitHub's runners, or the runner the
+# RELEASE_RUNNER variable names. Once the repository is public, pull
+# request checks move to GitHub's runners by themselves (ci.yml), so pull
+# request code never runs where releases do.
+jobs:
+  release:
+    name: GitHub release
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A self-hosted runner may not have gh; GitHub's machines do.
+      - run: command -v gh >/dev/null || (sudo -E apt-get update && sudo -E apt-get install -y gh)
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "selfchat-community $GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  image:
+    name: Docker image
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The build fetches the private selfchat/proto over SSH: the read-only
+      # deploy key goes into an agent for this job only, and the Dockerfile
+      # borrows it (--ssh). Nothing of it stays in the image.
+      - name: Read access to selfchat/proto
+        env:
+          KEY: ${{ secrets.PROTO_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          ssh: default=${{ env.SSH_AUTH_SOCK }}
+          push: true
+          tags: |
+            ghcr.io/selfchat/community:${{ github.ref_name }}
+            ghcr.io/selfchat/community:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/selfchat/community
+            org.opencontainers.image.description=selfchat community server
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+      - name: Forget the deploy key
+        if: always()
+        run: ssh-agent -k || true
