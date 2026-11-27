@@ -11,12 +11,17 @@ without.
 - Everything a community has is stored on its server, in SQLite or
   PostgreSQL. Channel messages aren't end-to-end encrypted: whoever runs
   the server can read them, and the app says so.
+- Voice channels go through the server too: each person sends their voice
+  to it once, and it passes it on to everyone else in the channel. So its
+  upload grows with each listener for each person talking: from about 40
+  to about 150 kbit/s each, depending on the voice quality the apps
+  choose. Up to 25 people per voice channel.
 
 It's being built in Phase 5: Communities (the plan is selfchat/client#177).
 The server holds communities, channels, categories, messages, members and
-invites, signs people in with their selfchat identity, and sends changes
-live, over the community protocol (`selfchat_proto::community`). The app
-connecting to it, roles, signed history, uploads and voice channels come
+invites, signs people in with their selfchat identity, sends changes live,
+and passes voice on in voice channels, over the community protocol
+(`selfchat_proto::community`). Roles, signed history and uploads come
 next.
 
 ```sh

@@ -3052,6 +3052,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "clap",
  "iroh",
  "iroh-mainline-address-lookup",
@@ -3072,7 +3073,7 @@ dependencies = [
 [[package]]
 name = "selfchat-proto"
 version = "0.27.0"
-source = "git+https://github.com/selfchat/proto?branch=community-protocol#520bf82a13816ad0f76da2cb2a380b13ca97525e"
+source = "git+https://github.com/selfchat/proto?branch=voice-channels#7cdedbedbe3a420667c3384ec2eee314c02feddb"
 dependencies = [
  "base64 0.22.1",
  "bip39",
