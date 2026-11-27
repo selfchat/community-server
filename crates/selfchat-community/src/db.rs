@@ -68,7 +68,11 @@ impl Db {
             None => {
                 std::fs::create_dir_all(data_dir).with_context(|| format!("couldn't make the data folder {}", data_dir.display()))?;
                 let file = data_dir.join(SQLITE_FILE);
-                (format!("sqlite://{}?mode=rwc", file.display()), Backend::Sqlite, Some(file))
+                // `sqlite://D:\data\…` reads D as a host: a Windows path needs
+                // forward slashes and a third slash before the drive.
+                let path = file.display().to_string().replace('\\', "/");
+                let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                (format!("sqlite://{path}?mode=rwc"), Backend::Sqlite, Some(file))
             }
         };
         let mut options = AnyPoolOptions::new()
