@@ -1,0 +1,9 @@
+# Only what the build needs goes to Docker.
+target/
+data/
+.git/
+.github/
+.claude/
+**/*.md
+.env
+.env.*

@@ -1,0 +1,124 @@
+# Run a community server with Docker
+
+A community server is reached by its own key over iroh, like your devices
+and mailbox servers, so it needs no domain, certificate or open port. It
+works behind a home router.
+
+Everything a community has is stored on its server. Channel messages aren't
+end-to-end encrypted: whoever runs the server can read them. Direct chats
+and groups never go through a community server.
+
+> **Not ready for people yet.** The server holds communities, channels,
+> messages and invites, and speaks the community protocol
+> (`selfchat_proto::community`), but the app can't connect to it yet.
+
+## 1. Start it
+
+Download `docker-compose.yml` from the newest release on
+[selfchat/community-releases](https://github.com/selfchat/community-releases/releases),
+then, in the same folder:
+
+```sh
+docker compose up -d
+```
+
+That pulls `ghcr.io/selfchat/community` (x86-64 and ARM64) and keeps the
+server running after restarts. Or, without Compose:
+
+```sh
+docker run -d --name selfchat-community --restart unless-stopped --network host \
+  -v selfchat-community-data:/var/lib/selfchat-community ghcr.io/selfchat/community:latest
+```
+
+### From a checkout
+
+To try changes before they're released, build the image from a checkout of
+selfchat/community instead of pulling it:
+
+```sh
+cd deploy
+GH_TOKEN=$(gh auth token) docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+The build fetches the protocol from selfchat/proto, private for now, with a
+GitHub token that can read it. The token is used during that one step and
+doesn't stay in the image. With `docker build` you can use your SSH agent
+instead:
+
+```sh
+docker build --ssh default -f deploy/Dockerfile -t ghcr.io/selfchat/community .
+```
+
+## 2. Become the owner
+
+On its first start, the server prints an **owner link** in its logs:
+
+```sh
+docker compose logs selfchat-community
+```
+
+Whoever opens it first in the selfchat app creates a community on this
+server and becomes its owner. It works once, for an hour. For another:
+
+```sh
+docker compose exec selfchat-community selfchat-community owner-link
+```
+
+## 3. See what it holds
+
+```sh
+docker compose exec selfchat-community selfchat-community status
+```
+
+shows the server's id, its relay, the database and its size, how many
+communities it holds and people are in them, and the owner links still
+waiting.
+
+## PostgreSQL for a large community
+
+SQLite, one file in the data folder, is enough for most communities. For a
+large one, add PostgreSQL. Put a password in a `.env` file next to the
+compose files (letters and digits only, since it goes into an address):
+
+```sh
+echo "SELFCHAT_POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+```
+
+PostgreSQL only listens on this machine (`127.0.0.1:5432`; set
+`SELFCHAT_POSTGRES_PORT` in `.env` if that's taken). Moving an existing
+SQLite server to PostgreSQL arrives later.
+
+## What to back up
+
+- **`selfchat-community-data`**: the server's key (`server.key`) and, with
+  SQLite, the database (`community.db`). Every invite link carries the
+  key: if it's lost, people can't reach the server at that address again.
+- **`selfchat-community-postgres`**, if you use PostgreSQL: the
+  communities themselves. Back it up with `pg_dump`, not by copying files
+  from a running database.
+
+## Settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SELFCHAT_DATA_DIR` | `/var/lib/selfchat-community` | The key and the SQLite database |
+| `SELFCHAT_DATABASE_URL` | none (SQLite) | `postgres://…` to use PostgreSQL |
+| `SELFCHAT_NO_RELAYS` | off | Don't use public relays: only apps that can reach this machine directly can connect |
+| `RUST_LOG` | `info` | More detail in the logs, e.g. `debug` |
+
+## Why host networking
+
+`docker-compose.yml` uses the machine's own network, so apps on the same
+network find the server by themselves and connect directly at once,
+instead of through a relay first. The server only connects out, so nothing
+is opened.
+
+## Clean up
+
+```sh
+docker compose down -v
+```
+
+`-v` deletes the volumes too: the server's key and its communities, for
+good.

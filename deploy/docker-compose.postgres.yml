@@ -1,0 +1,40 @@
+# PostgreSQL for a large community server, instead of SQLite. Add it to
+# docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+#
+# Put a password in a .env file next to these files first, letters and
+# digits only (it goes into an address):
+#
+#   SELFCHAT_POSTGRES_PASSWORD=<from `openssl rand -hex 24`>
+
+services:
+  selfchat-community:
+    environment:
+      SELFCHAT_DATABASE_URL: postgres://selfchat:${SELFCHAT_POSTGRES_PASSWORD:?put SELFCHAT_POSTGRES_PASSWORD in .env}@127.0.0.1:${SELFCHAT_POSTGRES_PORT:-5432}/selfchat
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: selfchat-community-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: selfchat
+      POSTGRES_DB: selfchat
+      POSTGRES_PASSWORD: ${SELFCHAT_POSTGRES_PASSWORD:?put SELFCHAT_POSTGRES_PASSWORD in .env}
+    # Only this machine can reach it, where the community server runs.
+    ports:
+      - 127.0.0.1:${SELFCHAT_POSTGRES_PORT:-5432}:5432
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "selfchat", "-d", "selfchat"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      # The communities themselves: back this up, with the data volume.
+      - selfchat-community-postgres:/var/lib/postgresql/data
+
+volumes:
+  selfchat-community-postgres:

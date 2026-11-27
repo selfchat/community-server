@@ -1,11 +1,36 @@
 [package]
 name = "selfchat-community"
-description = "selfchat community server: communities, rooms, roles, accounts, search, uploads, LiveKit tokens and mirroring"
+description = "selfchat community server: communities, channels, categories, members and roles, reached over iroh by the server's key"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "selfchat-community"
+path = "src/main.rs"
 
 [dependencies]
 selfchat-proto.workspace = true
+bytes = "1"
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+iroh.workspace = true
+iroh-mainline-address-lookup.workspace = true
+iroh-mdns-address-lookup.workspace = true
+qrcode.workspace = true
+rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+sqlx.workspace = true

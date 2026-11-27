@@ -1,0 +1,28 @@
+# The published image (ghcr.io/selfchat/community), built by
+# selfchat/community-releases from the static binaries it just made, for
+# x86-64 and ARM64. To build from source instead, use deploy/Dockerfile.
+
+FROM debian:bookworm-slim
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --home /var/lib/selfchat-community --create-home selfchat \
+ && chmod 0700 /var/lib/selfchat-community
+COPY bin/ /tmp/bin/
+RUN case "$TARGETARCH" in \
+      amd64) arch=x86_64 ;; \
+      arm64) arch=aarch64 ;; \
+      *) echo "unsupported: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && install -m 0755 "/tmp/bin/selfchat-community-$arch-linux" /usr/local/bin/selfchat-community \
+ && rm -rf /tmp/bin
+USER selfchat
+# The server's key (server.key) and, with SQLite, the database
+# (community.db). Back this folder up: every invite link depends on the key.
+ENV SELFCHAT_DATA_DIR=/var/lib/selfchat-community
+VOLUME /var/lib/selfchat-community
+# Reached over iroh by its key: no ports to open.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD ["selfchat-community", "status"]
+ENTRYPOINT ["selfchat-community"]
+CMD ["run"]
