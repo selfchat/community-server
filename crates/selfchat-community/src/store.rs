@@ -376,6 +376,8 @@ impl Db {
             members,
             role,
             latest: self.latest_event().await?,
+            // Who's in voice is filled in by whoever knows (`serve`).
+            voice: Vec::new(),
         })
     }
 
@@ -688,6 +690,20 @@ impl Db {
         let community = self.channel_community(channel).await?;
         match self.role(&community, identity).await? {
             Some(role) => Ok((community, role)),
+            None => refuse(Code::NotFound, "There's no such channel."),
+        }
+    }
+
+    /// A voice channel's community, for someone who may join it.
+    pub async fn voice_channel_for(&self, channel: &str, identity: &str) -> Outcome<String> {
+        let (community, _) = self.channel_for(channel, identity).await?;
+        let row: Option<(String,)> = sqlx::query_as("SELECT kind FROM channels WHERE id = $1")
+            .bind(channel)
+            .fetch_optional(self.pool())
+            .await?;
+        match row {
+            Some((kind,)) if kind_from(&kind) == ChannelKind::Voice => Ok(community),
+            Some(_) => refuse(Code::Invalid, "That's a text channel, not a voice channel."),
             None => refuse(Code::NotFound, "There's no such channel."),
         }
     }

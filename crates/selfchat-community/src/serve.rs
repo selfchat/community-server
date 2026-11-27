@@ -17,18 +17,20 @@ use crate::db::Db;
 use crate::endpoint::id_string;
 use crate::hub::Hub;
 use crate::store::{now_ms, Fail, Outcome};
+use crate::voice::Voice;
 
 /// How long a request may take to arrive.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Events sent per page while catching up.
 const CATCH_UP_PAGE: u32 = 500;
 /// What this server can do, for [`ServerInfo::features`].
-const FEATURES: &[&str] = &["communities", "invites", "live"];
+const FEATURES: &[&str] = &["communities", "invites", "live", "voice"];
 
 /// Everything connections share.
 pub struct Server {
     pub db: Arc<Db>,
     pub hub: Hub,
+    pub voice: Voice,
     limiter: Limiter,
 }
 
@@ -37,8 +39,23 @@ impl Server {
         Self {
             db,
             hub: Hub::default(),
+            voice: Voice::default(),
             limiter: Limiter::default(),
         }
+    }
+
+    /// At most `max` people in one voice channel, instead of
+    /// [`selfchat_proto::community::limits::VOICE_CHANNEL`].
+    pub fn with_voice_limit(mut self, max: usize) -> Self {
+        self.voice = Voice::new(max);
+        self
+    }
+
+    /// Publishes events, and whoever they take out of voice.
+    fn publish(&self, events: Vec<LiveEvent>) {
+        let gone = self.voice.after(&events);
+        self.hub.publish_all(events);
+        self.hub.publish_all(gone);
     }
 
     pub fn info() -> ServerInfo {
@@ -54,13 +71,24 @@ impl Server {
 struct Session {
     device: String,
     identity: OnceLock<String>,
+    conn: Connection,
 }
 
 pub async fn connection(conn: Connection, server: Arc<Server>) {
     let session = Arc::new(Session {
         device: id_string(&conn.remote_id()),
         identity: OnceLock::new(),
+        conn: conn.clone(),
     });
+    // Voice, while this connection is in a voice channel.
+    let voice = {
+        let (server, conn) = (server.clone(), conn.clone());
+        tokio::spawn(async move {
+            while let Ok(datagram) = conn.read_datagram().await {
+                server.voice.forward(&conn, &datagram);
+            }
+        })
+    };
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (server, session) = (server.clone(), session.clone());
         tokio::spawn(async move {
@@ -68,6 +96,10 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
                 tracing::debug!(error = %e, "a request stream ended early");
             }
         });
+    }
+    voice.abort();
+    if let Some(left) = server.voice.leave(&conn) {
+        server.hub.publish(left);
     }
     if let Some(identity) = session.identity.get() {
         if server.hub.depart(identity) {
@@ -198,7 +230,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             let summary = db.create_community(&token, &key, &name, me).await?;
             tracing::info!(members = summary.members, "a community was created");
             Res::Community {
-                community: db.snapshot(&summary.id, me, &|i| hub.is_online(i)).await?,
+                community: snapshot(server, &summary.id, me).await?,
             }
         }
         Req::Join { code } => {
@@ -207,20 +239,18 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             let (community, event) = db.join(&code, me).await?;
             hub.publish_all(event);
             Res::Community {
-                community: db.snapshot(&community, me, &|i| hub.is_online(i)).await?,
+                community: snapshot(server, &community, me).await?,
             }
         }
         Req::Leave { community } => {
-            hub.publish(db.leave(&community, signed_in(session)?).await?);
+            server.publish(vec![db.leave(&community, signed_in(session)?).await?]);
             Res::Ok
         }
         Req::MyCommunities => Res::Communities {
             communities: db.my_communities(signed_in(session)?).await?,
         },
         Req::Community { community } => Res::Community {
-            community: db
-                .snapshot(&community, signed_in(session)?, &|i| hub.is_online(i))
-                .await?,
+            community: snapshot(server, &community, signed_in(session)?).await?,
         },
         Req::UpdateCommunity {
             community,
@@ -273,7 +303,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             Res::Channel { channel }
         }
         Req::DeleteChannel { channel } => {
-            hub.publish_all(db.delete_channel(&channel, signed_in(session)?).await?);
+            server.publish(db.delete_channel(&channel, signed_in(session)?).await?);
             Res::Ok
         }
         Req::CreateCategory { community, name } => {
@@ -379,9 +409,11 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             community,
             identity,
         } => {
-            hub.publish_all(
+            server.publish(
                 db.remove(&community, signed_in(session)?, &identity, false)
-                    .await?,
+                    .await?
+                    .into_iter()
+                    .collect(),
             );
             Res::Ok
         }
@@ -389,10 +421,45 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             community,
             identity,
         } => {
-            hub.publish_all(
+            server.publish(
                 db.remove(&community, signed_in(session)?, &identity, true)
-                    .await?,
+                    .await?
+                    .into_iter()
+                    .collect(),
             );
+            Res::Ok
+        }
+        Req::JoinVoice {
+            channel,
+            muted,
+            sound_off,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let community = db.voice_channel_for(&channel, me).await?;
+            let joined =
+                server
+                    .voice
+                    .join(&session.conn, &community, &channel, me, muted, sound_off)?;
+            hub.publish_all(joined.events);
+            Res::Voice {
+                channel,
+                you: joined.you,
+                members: joined.members,
+            }
+        }
+        Req::LeaveVoice => {
+            signed_in(session)?;
+            if let Some(left) = server.voice.leave(&session.conn) {
+                hub.publish(left);
+            }
+            Res::Ok
+        }
+        Req::VoiceState { muted, sound_off } => {
+            signed_in(session)?;
+            if let Some(changed) = server.voice.update(&session.conn, muted, sound_off) {
+                hub.publish(changed);
+            }
             Res::Ok
         }
         Req::Unban {
@@ -405,6 +472,20 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         // Handled in `stream`.
         Req::Subscribe { .. } => error(Code::Invalid, "Subscribe on its own stream."),
     })
+}
+
+/// A community as `me` sees it, with who's in its voice channels.
+async fn snapshot(
+    server: &Server,
+    community: &str,
+    me: &str,
+) -> Outcome<selfchat_proto::community::CommunityState> {
+    let mut state = server
+        .db
+        .snapshot(community, me, &|i| server.hub.is_online(i))
+        .await?;
+    state.voice = server.voice.members_of(community);
+    Ok(state)
 }
 
 /// Tells someone's communities they came online or went offline.
@@ -531,6 +612,8 @@ enum Action {
     Invite,
     /// Messages and reactions.
     Message,
+    /// Joining voice channels.
+    Voice,
 }
 
 impl Action {
@@ -540,6 +623,7 @@ impl Action {
             Action::SignIn => 20,
             Action::Invite => 30,
             Action::Message => 120,
+            Action::Voice => 60,
         }
     }
 }

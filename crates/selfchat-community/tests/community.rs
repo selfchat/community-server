@@ -12,10 +12,12 @@ use selfchat_community::db::Db;
 use selfchat_community::endpoint::{CommunityEndpoint, EndpointConfig, ALPN};
 use selfchat_community::key;
 use selfchat_community::serve::Server;
+use selfchat_proto::call::AudioPacket;
 use selfchat_proto::community::{
     ChannelKind, CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res,
     CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, Role,
 };
+use selfchat_proto::community::{VoiceAudio, VoiceMember};
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
 use selfchat_proto::identity::{DeviceCert, DeviceKey, Identity, RecoveryWords};
 
@@ -30,6 +32,11 @@ struct TestServer {
 /// SQLite in a temporary folder, or with `SELFCHAT_TEST_POSTGRES_URL` set,
 /// a new PostgreSQL database of its own on that server.
 async fn server() -> TestServer {
+    server_with(|s| s).await
+}
+
+/// A server set up by `setup` (a smaller voice channel limit, say).
+async fn server_with(setup: impl FnOnce(Server) -> Server) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let url = match std::env::var("SELFCHAT_TEST_POSTGRES_URL") {
         Ok(admin) => Some(fresh_postgres(&admin).await),
@@ -44,7 +51,7 @@ async fn server() -> TestServer {
     };
     let endpoint = CommunityEndpoint::start(
         key::load_or_make(dir.path()).unwrap(),
-        Arc::new(Server::new(db.clone())),
+        Arc::new(setup(Server::new(db.clone()))),
         cfg,
     )
     .await
@@ -738,4 +745,256 @@ async fn a_banned_person_cant_come_back() {
     join(&bob, &invite_code(&alice, &id, None).await).await;
     alice.close().await;
     bob.close().await;
+}
+
+// Voice channels -----------------------------------------------------------------
+
+/// The next voice event (joined, updated, left), skipping the rest.
+async fn next_voice(recv: &mut RecvStream) -> EventKind {
+    loop {
+        let event: LiveEvent = read(recv).await;
+        if matches!(
+            event.event,
+            EventKind::VoiceJoined { .. }
+                | EventKind::VoiceUpdated { .. }
+                | EventKind::VoiceLeft { .. }
+        ) {
+            return event.event;
+        }
+    }
+}
+
+impl App {
+    async fn join_voice(&self, channel: &str) -> (VoiceMember, Vec<VoiceMember>) {
+        match self
+            .ok(Req::JoinVoice {
+                channel: channel.into(),
+                muted: false,
+                sound_off: false,
+            })
+            .await
+        {
+            Res::Voice { you, members, .. } => (you, members),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn speak(&self, seq: u32) {
+        let opus = [seq as u8; 40];
+        self.conn
+            .send_datagram(AudioPacket { seq, opus: &opus }.encode().into())
+            .unwrap();
+    }
+
+    /// The next voice that reaches this device: (whose number, sequence).
+    async fn hears(&self) -> (u32, u32) {
+        let datagram = tokio::time::timeout(WAIT, self.conn.read_datagram())
+            .await
+            .expect("voice in time")
+            .unwrap();
+        let voice = VoiceAudio::decode(&datagram).expect("a VoiceAudio");
+        assert_eq!(voice.opus, &[voice.seq as u8; 40][..], "the voice as sent");
+        (voice.from, voice.seq)
+    }
+
+    /// Nothing reaches this device for a moment.
+    async fn hears_nothing(&self) {
+        let got = tokio::time::timeout(Duration::from_millis(400), self.conn.read_datagram()).await;
+        assert!(got.is_err(), "heard something: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn voice_channels_pass_voice_on_to_the_others() {
+    let server = server_with(|s| s.with_voice_limit(2)).await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let code = invite_code(&alice, &community.summary.id, None).await;
+    let bobs_words = RecoveryWords::generate();
+    let bob = App::connect(&server, bobs_words.identity(), DeviceKey::generate()).await;
+    bob.sign_in().await;
+    let (carol, dave) = (App::new(&server).await, App::new(&server).await);
+    for app in [&bob, &carol, &dave] {
+        join(app, &code).await;
+    }
+    let lounge = match alice
+        .ok(Req::CreateChannel {
+            community: community.summary.id.clone(),
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            category: None,
+        })
+        .await
+    {
+        Res::Channel { channel } => channel.id,
+        other => panic!("{other:?}"),
+    };
+    // Carol watches without joining.
+    let mut watch = carol.subscribe(0).await;
+    alice
+        .refused(
+            Req::JoinVoice {
+                channel: general(&community),
+                muted: false,
+                sound_off: false,
+            },
+            Code::Invalid,
+        )
+        .await;
+
+    // Alice and Bob join; the channel takes two, so Dave can't.
+    let (a, members) = alice.join_voice(&lounge).await;
+    assert_eq!((members.len(), a.identity.clone()), (1, alice.id()));
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.identity == alice.id())
+    );
+    let (b, members) = bob.join_voice(&lounge).await;
+    assert_eq!(members.len(), 2);
+    assert_ne!(a.id, b.id);
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.identity == bob.id())
+    );
+    dave.refused(
+        Req::JoinVoice {
+            channel: lounge.clone(),
+            muted: false,
+            sound_off: false,
+        },
+        Code::Full,
+    )
+    .await;
+    match carol
+        .ok(Req::Community {
+            community: community.summary.id.clone(),
+        })
+        .await
+    {
+        Res::Community { community } => {
+            let mut who: Vec<&str> = community
+                .voice
+                .iter()
+                .map(|m| m.identity.as_str())
+                .collect();
+            who.sort();
+            let mut want = vec![alice.id(), bob.id()];
+            want.sort();
+            assert_eq!(who, want, "a fresh read shows who's in voice");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Alice speaks: Bob hears her, by her number; Carol, outside, hears nothing.
+    alice.speak(1);
+    assert_eq!(bob.hears().await, (a.id, 1));
+    carol.hears_nothing().await;
+    alice.hears_nothing().await;
+    bob.speak(2);
+    assert_eq!(alice.hears().await, (b.id, 2));
+
+    // Bob turns his sound off: he's sent nothing, and everyone sees it.
+    bob.ok(Req::VoiceState {
+        muted: false,
+        sound_off: true,
+    })
+    .await;
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceUpdated { member } if member.sound_off && member.identity == bob.id())
+    );
+    alice.speak(3);
+    bob.hears_nothing().await;
+    // Alice mutes: nothing of hers is passed on, even to Bob with sound on again.
+    bob.ok(Req::VoiceState {
+        muted: false,
+        sound_off: false,
+    })
+    .await;
+    alice
+        .ok(Req::VoiceState {
+            muted: true,
+            sound_off: false,
+        })
+        .await;
+    next_voice(&mut watch).await;
+    next_voice(&mut watch).await;
+    alice.speak(4);
+    bob.hears_nothing().await;
+    alice
+        .ok(Req::VoiceState {
+            muted: false,
+            sound_off: false,
+        })
+        .await;
+    next_voice(&mut watch).await;
+
+    // Bob's other device joins: one voice channel per person, so it moves him.
+    let bob2 = App::connect(&server, bobs_words.identity(), DeviceKey::generate()).await;
+    bob2.sign_in().await;
+    let (b2, members) = bob2.join_voice(&lounge).await;
+    assert_eq!(members.len(), 2, "still two people");
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, .. } if identity == bob.id())
+    );
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.id == b2.id)
+    );
+    alice.speak(5);
+    assert_eq!(bob2.hears().await, (a.id, 5));
+    bob.hears_nothing().await;
+
+    // Removing Bob from the community takes him out of voice too.
+    alice
+        .ok(Req::Remove {
+            community: community.summary.id.clone(),
+            identity: bob.id(),
+        })
+        .await;
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, .. } if identity == bob.id())
+    );
+    alice.speak(6);
+    bob2.hears_nothing().await;
+
+    // Deleting the voice channel empties it.
+    dave.join_voice(&lounge).await;
+    next_voice(&mut watch).await;
+    alice
+        .ok(Req::DeleteChannel {
+            channel: lounge.clone(),
+        })
+        .await;
+    let mut gone = vec![];
+    for _ in 0..2 {
+        match next_voice(&mut watch).await {
+            EventKind::VoiceLeft { identity, channel } => {
+                assert_eq!(channel, lounge);
+                gone.push(identity);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    gone.sort();
+    let mut want = vec![alice.id(), dave.id()];
+    want.sort();
+    assert_eq!(gone, want);
+
+    // Closing the connection leaves: Dave joins a new voice channel and goes.
+    let den = match alice
+        .ok(Req::CreateChannel {
+            community: community.summary.id.clone(),
+            name: "Den".into(),
+            kind: ChannelKind::Voice,
+            category: None,
+        })
+        .await
+    {
+        Res::Channel { channel } => channel.id,
+        other => panic!("{other:?}"),
+    };
+    dave.join_voice(&den).await;
+    next_voice(&mut watch).await;
+    let dave_id = dave.id();
+    dave.close().await;
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, channel } if identity == dave_id && channel == den)
+    );
 }
