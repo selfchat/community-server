@@ -13,8 +13,9 @@ without.
   the server can read them, and the app says so.
 - Voice channels go through the server too: each person sends their voice
   to it once, and it passes it on to everyone else in the channel. So its
-  upload grows with the number of people talking to each other (about
-  50 kbit/s per listener per speaker). Up to 25 people per voice channel.
+  upload grows with each listener for each person talking: from about 40
+  to about 150 kbit/s each, depending on the voice quality the apps
+  choose. Up to 25 people per voice channel.
 
 It's being built in Phase 5: Communities (the plan is selfchat/client#177).
 The server holds communities, channels, categories, messages, members and
