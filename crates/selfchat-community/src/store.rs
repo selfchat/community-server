@@ -148,6 +148,103 @@ async fn record(conn: &mut AnyConnection, community: &str, event: EventKind) -> 
     })
 }
 
+/// Takes this community's lock for the rest of the transaction: the first
+/// statement of every change to a community. It's a write, so another
+/// change to the same community waits here (a row lock in PostgreSQL, the
+/// one writer in SQLite) until this one commits, and everything it reads
+/// afterwards is what the last change left. That makes each change
+/// read-decide-write in one step, and numbers a community's events in the
+/// order they commit.
+async fn lock_community(conn: &mut AnyConnection, community: &str) -> Outcome<()> {
+    let locked = sqlx::query("UPDATE communities SET name = name WHERE id = $1")
+        .bind(community)
+        .execute(&mut *conn)
+        .await?;
+    if locked.rows_affected() != 1 {
+        return refuse(Code::NotFound, "There's no such community.");
+    }
+    Ok(())
+}
+
+/// [`Db::role`], inside a transaction.
+async fn role_in(
+    conn: &mut AnyConnection,
+    community: &str,
+    identity: &str,
+) -> Outcome<Option<Role>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT role FROM members WHERE community = $1 AND identity = $2")
+            .bind(community)
+            .bind(identity)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(row.map(|(r,)| role_from(&r)))
+}
+
+/// [`Db::member_role`], inside a transaction.
+async fn member_in(conn: &mut AnyConnection, community: &str, identity: &str) -> Outcome<Role> {
+    match role_in(conn, community, identity).await? {
+        Some(role) => Ok(role),
+        None => refuse(
+            Code::NotFound,
+            "There's no such community, or you're not in it.",
+        ),
+    }
+}
+
+/// [`Db::manager_role`], inside a transaction.
+async fn manager_in(conn: &mut AnyConnection, community: &str, identity: &str) -> Outcome<Role> {
+    let role = member_in(conn, community, identity).await?;
+    if !can_manage(role) {
+        return refuse(
+            Code::NotAllowed,
+            "Only the owner and moderators can do that.",
+        );
+    }
+    Ok(role)
+}
+
+/// For changing or deleting a channel, inside a transaction: you're in its
+/// community with a say over channels, and the channel is still there.
+async fn channel_manager_in(
+    conn: &mut AnyConnection,
+    community: &str,
+    channel: &str,
+    by: &str,
+    what: &str,
+) -> Outcome<()> {
+    let Some(role) = role_in(conn, community, by).await? else {
+        return refuse(Code::NotFound, "There's no such channel.");
+    };
+    let found: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM channels WHERE id = $1 AND community = $2")
+            .bind(channel)
+            .bind(community)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if found.is_none() {
+        return refuse(Code::NotFound, "There's no such channel.");
+    }
+    if !can_manage(role) {
+        return refuse(
+            Code::NotAllowed,
+            &format!("Only the owner and moderators can {what} channels."),
+        );
+    }
+    Ok(())
+}
+
+/// A message's reactions, inside a transaction.
+async fn reactions_in(conn: &mut AnyConnection, message: &str) -> Outcome<Vec<Reaction>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT emoji, identity FROM reactions WHERE message = $1 ORDER BY at, identity",
+    )
+    .bind(message)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(group_reactions(rows))
+}
+
 /// An invite's community, uses, use limit, expiry and whether it was revoked.
 type InviteState = (String, i64, Option<i64>, Option<i64>, i64);
 /// An invite's code, maker, uses, use limit and expiry.
@@ -201,17 +298,6 @@ impl Db {
                 "There's no such community, or you're not in it.",
             ),
         }
-    }
-
-    async fn manager_role(&self, community: &str, identity: &str) -> Outcome<Role> {
-        let role = self.member_role(community, identity).await?;
-        if !can_manage(role) {
-            return refuse(
-                Code::NotAllowed,
-                "Only the owner and moderators can do that.",
-            );
-        }
-        Ok(role)
     }
 
     /// The communities on this server someone is in.
@@ -330,6 +416,10 @@ impl Db {
         identity: &str,
         online: &(dyn Fn(&str) -> bool + Sync),
     ) -> Outcome<CommunityState> {
+        // The newest event number first: a change made while the rest is
+        // read is then replayed to the app by catching up (it's the whole
+        // thing each time), never missed.
+        let latest = self.latest_event().await?;
         let role = self.member_role(community, identity).await?;
         let summary = self.summary(community).await?;
         let rows: Vec<ChannelRow> = sqlx::query_as(sql(format!(
@@ -375,7 +465,7 @@ impl Db {
             layout,
             members,
             role,
-            latest: self.latest_event().await?,
+            latest,
             // Who's in voice is filled in by whoever knows (`serve`).
             voice: Vec::new(),
         })
@@ -389,13 +479,14 @@ impl Db {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Outcome<LiveEvent> {
-        if self.member_role(community, by).await? != Role::Owner {
-            return refuse(Code::NotAllowed, "Only the owner can change the community.");
-        }
         let name = name.map(|n| clean_name(n, "community")).transpose()?;
         let description = description.map(clean_topic).transpose()?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        if member_in(conn, community, by).await? != Role::Owner {
+            return refuse(Code::NotAllowed, "Only the owner can change the community.");
+        }
         if let Some(name) = &name {
             sqlx::query("UPDATE communities SET name = $1 WHERE id = $2")
                 .bind(name)
@@ -451,11 +542,14 @@ impl Db {
         max_uses: Option<u32>,
         expires_at: Option<i64>,
     ) -> Outcome<Invite> {
-        self.member_role(community, by).await?;
         if max_uses == Some(0) || expires_at.is_some_and(|e| e <= now()) {
             return refuse(Code::Invalid, "That invite would never work.");
         }
         let code = new_invite_code();
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        member_in(conn, community, by).await?;
         sqlx::query("INSERT INTO invites (code, community, made_by, uses, max_uses, expires_at, revoked, created_at) VALUES ($1, $2, $3, 0, $4, $5, 0, $6)")
             .bind(&code)
             .bind(community)
@@ -463,8 +557,9 @@ impl Db {
             .bind(max_uses.map(i64::from))
             .bind(expires_at)
             .bind(now())
-            .execute(self.pool())
+            .execute(&mut *conn)
             .await?;
+        tx.commit().await?;
         Ok(Invite {
             link: self.invite_link(&code).await?,
             code,
@@ -546,36 +641,40 @@ impl Db {
     /// Joins with an invite. Joining a community you're in is harmless and
     /// doesn't use the invite up.
     pub async fn join(&self, code: &str, identity: &str) -> Outcome<(String, Option<LiveEvent>)> {
-        // Already in it: opening the link again just opens the community,
-        // even once the invite is used up.
+        let code = code.trim();
         let invited: Option<(String,)> =
             sqlx::query_as("SELECT community FROM invites WHERE code = $1")
-                .bind(code.trim())
+                .bind(code)
                 .fetch_optional(self.pool())
                 .await?;
-        if let Some((community,)) = invited {
-            if self.role(&community, identity).await?.is_some() {
-                return Ok((community, None));
-            }
+        let Some((community,)) = invited else {
+            return refuse(Code::NotFound, "This invite doesn't exist.");
+        };
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        // Everything below is decided under the community's lock, so a ban,
+        // a removal or another join can't come in between the checks and the
+        // new member.
+        lock_community(conn, &community).await?;
+        // Already in it: opening the link again just opens the community,
+        // even once the invite is used up.
+        if role_in(conn, &community, identity).await?.is_some() {
+            return Ok((community, None));
         }
-        let community = self.working_invite(code).await?;
         let banned: Option<(i64,)> =
             sqlx::query_as("SELECT banned_at FROM bans WHERE community = $1 AND identity = $2")
                 .bind(&community)
                 .bind(identity)
-                .fetch_optional(self.pool())
+                .fetch_optional(&mut *conn)
                 .await?;
         if banned.is_some() {
             return refuse(Code::Banned, "You can't join this community.");
         }
-        let mut tx = self.pool().begin().await?;
-        let conn = tx.acquire().await?;
         // Counts the use only while the invite still has one left.
         let used = sqlx::query(
-            "UPDATE invites SET uses = uses + 1 WHERE code = $1 AND revoked = 0 AND (max_uses IS NULL OR uses < max_uses) \
-             AND (expires_at IS NULL OR expires_at > $2)",
+            "UPDATE invites SET uses = uses + 1 WHERE code = $1 AND revoked = 0 AND (max_uses IS NULL OR uses < max_uses)              AND (expires_at IS NULL OR expires_at > $2)",
         )
-        .bind(code.trim())
+        .bind(code)
         .bind(now())
         .execute(&mut *conn)
         .await?;
@@ -602,10 +701,15 @@ impl Db {
 
     /// Leaves a community. The owner can't.
     pub async fn leave(&self, community: &str, identity: &str) -> Outcome<LiveEvent> {
-        if self.member_role(community, identity).await? == Role::Owner {
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        if member_in(conn, community, identity).await? == Role::Owner {
             return refuse(Code::NotAllowed, "The owner can't leave their community.");
         }
-        self.drop_member(community, identity).await
+        let event = drop_member(conn, community, identity).await?;
+        tx.commit().await?;
+        Ok(event)
     }
 
     /// Removes someone, and with `ban` stops them joining again. Owners
@@ -617,11 +721,14 @@ impl Db {
         identity: &str,
         ban: bool,
     ) -> Outcome<Option<LiveEvent>> {
-        let my_role = self.manager_role(community, by).await?;
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        let my_role = manager_in(conn, community, by).await?;
         if identity == by {
             return refuse(Code::Invalid, "You can't remove yourself. Leave instead.");
         }
-        let their_role = self.role(community, identity).await?;
+        let their_role = role_in(conn, community, identity).await?;
         if matches!(their_role, Some(Role::Owner))
             || (my_role == Role::Moderator && matches!(their_role, Some(Role::Moderator)))
         {
@@ -632,43 +739,30 @@ impl Db {
                 .bind(community)
                 .bind(identity)
                 .bind(now())
-                .execute(self.pool())
+                .execute(&mut *conn)
                 .await?;
         }
-        if their_role.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(self.drop_member(community, identity).await?))
+        let event = if their_role.is_none() {
+            None
+        } else {
+            Some(drop_member(conn, community, identity).await?)
+        };
+        tx.commit().await?;
+        Ok(event)
     }
 
     pub async fn unban(&self, community: &str, by: &str, identity: &str) -> Outcome<()> {
-        self.manager_role(community, by).await?;
-        sqlx::query("DELETE FROM bans WHERE community = $1 AND identity = $2")
-            .bind(community)
-            .bind(identity)
-            .execute(self.pool())
-            .await?;
-        Ok(())
-    }
-
-    async fn drop_member(&self, community: &str, identity: &str) -> Outcome<LiveEvent> {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
-        sqlx::query("DELETE FROM members WHERE community = $1 AND identity = $2")
+        lock_community(conn, community).await?;
+        manager_in(conn, community, by).await?;
+        sqlx::query("DELETE FROM bans WHERE community = $1 AND identity = $2")
             .bind(community)
             .bind(identity)
             .execute(&mut *conn)
             .await?;
-        let event = record(
-            conn,
-            community,
-            EventKind::MemberLeft {
-                identity: identity.into(),
-            },
-        )
-        .await?;
         tx.commit().await?;
-        Ok(event)
+        Ok(())
     }
 
     // Channels and categories -------------------------------------------------
@@ -716,21 +810,22 @@ impl Db {
         kind: ChannelKind,
         category: Option<&str>,
     ) -> Outcome<(Channel, Vec<LiveEvent>)> {
-        self.manager_role(community, by).await?;
         let name = clean_name(name, "channel")?;
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        manager_in(conn, community, by).await?;
         if let Some(category) = category {
             let found: Option<(String,)> =
                 sqlx::query_as("SELECT id FROM categories WHERE id = $1 AND community = $2")
                     .bind(category)
                     .bind(community)
-                    .fetch_optional(self.pool())
+                    .fetch_optional(&mut *conn)
                     .await?;
             if found.is_none() {
                 return refuse(Code::NotFound, "There's no such category.");
             }
         }
-        let mut tx = self.pool().begin().await?;
-        let conn = tx.acquire().await?;
         let (next,): (Option<i64>,) = match category {
             Some(c) => {
                 sqlx::query_as("SELECT MAX(position) + 1 FROM channels WHERE category = $1")
@@ -782,17 +877,13 @@ impl Db {
         name: Option<&str>,
         topic: Option<&str>,
     ) -> Outcome<(Channel, LiveEvent)> {
-        let (community, role) = self.channel_for(channel, by).await?;
-        if !can_manage(role) {
-            return refuse(
-                Code::NotAllowed,
-                "Only the owner and moderators can change channels.",
-            );
-        }
+        let community = self.channel_community(channel).await?;
         let name = name.map(|n| clean_name(n, "channel")).transpose()?;
         let topic = topic.map(clean_topic).transpose()?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        channel_manager_in(conn, &community, channel, by, "change").await?;
         if let Some(name) = &name {
             sqlx::query("UPDATE channels SET name = $1 WHERE id = $2")
                 .bind(name)
@@ -827,15 +918,11 @@ impl Db {
     }
 
     pub async fn delete_channel(&self, channel: &str, by: &str) -> Outcome<Vec<LiveEvent>> {
-        let (community, role) = self.channel_for(channel, by).await?;
-        if !can_manage(role) {
-            return refuse(
-                Code::NotAllowed,
-                "Only the owner and moderators can delete channels.",
-            );
-        }
+        let community = self.channel_community(channel).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        channel_manager_in(conn, &community, channel, by, "delete").await?;
         sqlx::query(
             "DELETE FROM reactions WHERE message IN (SELECT id FROM messages WHERE channel = $1)",
         )
@@ -870,10 +957,11 @@ impl Db {
         by: &str,
         name: &str,
     ) -> Outcome<(Category, Vec<LiveEvent>)> {
-        self.manager_role(community, by).await?;
         let name = clean_name(name, "category")?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        manager_in(conn, community, by).await?;
         let (next,): (Option<i64>,) =
             sqlx::query_as("SELECT MAX(position) + 1 FROM categories WHERE community = $1")
                 .bind(community)
@@ -907,7 +995,7 @@ impl Db {
         Ok((category, vec![created, moved]))
     }
 
-    async fn category_community(&self, category: &str, by: &str) -> Outcome<String> {
+    async fn category_community(&self, category: &str) -> Outcome<String> {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT community FROM categories WHERE id = $1")
                 .bind(category)
@@ -916,7 +1004,6 @@ impl Db {
         let Some((community,)) = row else {
             return refuse(Code::NotFound, "There's no such category.");
         };
-        self.manager_role(&community, by).await?;
         Ok(community)
     }
 
@@ -926,15 +1013,20 @@ impl Db {
         by: &str,
         name: &str,
     ) -> Outcome<(Category, LiveEvent)> {
-        let community = self.category_community(category, by).await?;
+        let community = self.category_community(category).await?;
         let name = clean_name(name, "category")?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
-        sqlx::query("UPDATE categories SET name = $1 WHERE id = $2")
+        lock_community(conn, &community).await?;
+        manager_in(conn, &community, by).await?;
+        let done = sqlx::query("UPDATE categories SET name = $1 WHERE id = $2")
             .bind(&name)
             .bind(category)
             .execute(&mut *conn)
             .await?;
+        if done.rows_affected() != 1 {
+            return refuse(Code::NotFound, "There's no such category.");
+        }
         let updated = Category {
             id: category.into(),
             community: community.clone(),
@@ -955,9 +1047,18 @@ impl Db {
     /// Deletes a category; its channels move to the end of those above
     /// every category.
     pub async fn delete_category(&self, category: &str, by: &str) -> Outcome<Vec<LiveEvent>> {
-        let community = self.category_community(category, by).await?;
+        let community = self.category_community(category).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        manager_in(conn, &community, by).await?;
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM categories WHERE id = $1")
+            .bind(category)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if exists.is_none() {
+            return refuse(Code::NotFound, "There's no such category.");
+        }
         let (next,): (Option<i64>,) = sqlx::query_as(
             "SELECT MAX(position) + 1 FROM channels WHERE community = $1 AND category IS NULL",
         )
@@ -1002,9 +1103,10 @@ impl Db {
         by: &str,
         layout: &Layout,
     ) -> Outcome<LiveEvent> {
-        self.manager_role(community, by).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, community).await?;
+        manager_in(conn, community, by).await?;
         let channels: Vec<(String,)> =
             sqlx::query_as("SELECT id FROM channels WHERE community = $1")
                 .bind(community)
@@ -1135,10 +1237,27 @@ impl Db {
         nonce: &str,
         reply_to: Option<&str>,
     ) -> Outcome<(Message, Option<LiveEvent>)> {
-        let (community, _) = self.channel_for(channel, by).await?;
+        let community = self.channel_community(channel).await?;
         let text = clean_message(text)?;
         if nonce.is_empty() || nonce.len() > 64 {
             return refuse(Code::Invalid, "The message needs an id from the app.");
+        }
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        // Under the community's lock: still a member, the channel still
+        // there, the nonce not used by a twin request, and the message
+        // numbered after the last one in its channel.
+        lock_community(conn, &community).await?;
+        if role_in(conn, &community, by).await?.is_none() {
+            return refuse(Code::NotFound, "There's no such channel.");
+        }
+        let channel_here: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM channels WHERE id = $1")
+                .bind(channel)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if channel_here.is_none() {
+            return refuse(Code::NotFound, "There's no such channel.");
         }
         let already: Option<(String,)> = sqlx::query_as(
             "SELECT id FROM messages WHERE channel = $1 AND author = $2 AND nonce = $3",
@@ -1146,9 +1265,10 @@ impl Db {
         .bind(channel)
         .bind(by)
         .bind(nonce)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *conn)
         .await?;
         if let Some((id,)) = already {
+            tx.rollback().await?;
             return Ok((self.message(&id).await?, None));
         }
         if let Some(reply_to) = reply_to {
@@ -1156,12 +1276,19 @@ impl Db {
                 sqlx::query_as("SELECT id FROM messages WHERE id = $1 AND channel = $2")
                     .bind(reply_to)
                     .bind(channel)
-                    .fetch_optional(self.pool())
+                    .fetch_optional(&mut *conn)
                     .await?;
             if found.is_none() {
                 return refuse(Code::NotFound, "The message you're replying to is gone.");
             }
         }
+        // Strictly after the channel's newest message, so everyone sorts a
+        // channel the way its events arrived, even within one millisecond.
+        let (newest,): (Option<i64>,) =
+            sqlx::query_as("SELECT MAX(sent_at) FROM messages WHERE channel = $1")
+                .bind(channel)
+                .fetch_one(&mut *conn)
+                .await?;
         let message = Message {
             id: new_id(),
             channel: channel.into(),
@@ -1169,12 +1296,10 @@ impl Db {
             text,
             nonce: nonce.into(),
             reply_to: reply_to.map(String::from),
-            sent_at: now_ms(),
+            sent_at: now_ms().max(newest.map_or(0, |n| n + 1)),
             edited_at: None,
             reactions: vec![],
         };
-        let mut tx = self.pool().begin().await?;
-        let conn = tx.acquire().await?;
         sqlx::query(sql(format!(
             "INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)"
         )))
@@ -1202,13 +1327,26 @@ impl Db {
     /// Changes your own message.
     pub async fn edit(&self, id: &str, by: &str, text: &str) -> Outcome<(Message, LiveEvent)> {
         let message = self.message(id).await?;
-        let (community, _) = self.channel_for(&message.channel, by).await?;
-        if message.author != by {
-            return refuse(Code::NotAllowed, "You can only change your own messages.");
-        }
+        let community = self.channel_community(&message.channel).await?;
         let text = clean_message(text)?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        if role_in(conn, &community, by).await?.is_none() {
+            return refuse(Code::NotFound, "There's no such channel.");
+        }
+        let row: Option<MessageRow> = sqlx::query_as(sql(format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return refuse(Code::NotFound, "There's no such message.");
+        };
+        if row.2 != by {
+            return refuse(Code::NotAllowed, "You can only change your own messages.");
+        }
         sqlx::query("UPDATE messages SET text = $1, edited_at = $2 WHERE id = $3")
             .bind(&text)
             .bind(now_ms())
@@ -1221,7 +1359,8 @@ impl Db {
         .bind(id)
         .fetch_one(&mut *conn)
         .await?;
-        let edited = message_from(&row, message.reactions);
+        let reactions = reactions_in(conn, id).await?;
+        let edited = message_from(&row, reactions);
         let event = record(
             conn,
             &community,
@@ -1237,12 +1376,23 @@ impl Db {
     /// Deletes your own message, or anyone's as owner or moderator.
     pub async fn delete_message(&self, id: &str, by: &str) -> Outcome<LiveEvent> {
         let message = self.message(id).await?;
-        let (community, role) = self.channel_for(&message.channel, by).await?;
-        if message.author != by && !can_manage(role) {
-            return refuse(Code::NotAllowed, "You can only delete your own messages.");
-        }
+        let community = self.channel_community(&message.channel).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        let Some(role) = role_in(conn, &community, by).await? else {
+            return refuse(Code::NotFound, "There's no such channel.");
+        };
+        let author: Option<(String,)> = sqlx::query_as("SELECT author FROM messages WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some((author,)) = author else {
+            return refuse(Code::NotFound, "There's no such message.");
+        };
+        if author != by && !can_manage(role) {
+            return refuse(Code::NotAllowed, "You can only delete your own messages.");
+        }
         sqlx::query("DELETE FROM reactions WHERE message = $1")
             .bind(id)
             .execute(&mut *conn)
@@ -1274,13 +1424,24 @@ impl Db {
         on: bool,
     ) -> Outcome<Option<LiveEvent>> {
         let message = self.message(id).await?;
-        let (community, _) = self.channel_for(&message.channel, by).await?;
+        let community = self.channel_community(&message.channel).await?;
         let emoji = emoji.trim();
         if emoji.is_empty() || emoji.chars().count() > limits::REACTION {
             return refuse(Code::Invalid, "That isn't a reaction.");
         }
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        if role_in(conn, &community, by).await?.is_none() {
+            return refuse(Code::NotFound, "There's no such channel.");
+        }
+        let here: Option<(String,)> = sqlx::query_as("SELECT id FROM messages WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if here.is_none() {
+            return refuse(Code::NotFound, "There's no such message.");
+        }
         let changed = if on {
             sqlx::query("INSERT INTO reactions (message, emoji, identity, at) VALUES ($1, $2, $3, $4) ON CONFLICT (message, emoji, identity) DO NOTHING")
                 .bind(id)
@@ -1370,6 +1531,35 @@ impl Db {
     }
 }
 
+/// Takes someone out of a community and records it, in the caller's
+/// transaction. Refuses if they're already gone, so leaving twice at once
+/// is one event.
+async fn drop_member(
+    conn: &mut AnyConnection,
+    community: &str,
+    identity: &str,
+) -> Outcome<LiveEvent> {
+    let gone = sqlx::query("DELETE FROM members WHERE community = $1 AND identity = $2")
+        .bind(community)
+        .bind(identity)
+        .execute(&mut *conn)
+        .await?;
+    if gone.rows_affected() != 1 {
+        return refuse(
+            Code::NotFound,
+            "There's no such community, or you're not in it.",
+        );
+    }
+    record(
+        conn,
+        community,
+        EventKind::MemberLeft {
+            identity: identity.into(),
+        },
+    )
+    .await
+}
+
 fn message_from(row: &MessageRow, reactions: Vec<Reaction>) -> Message {
     Message {
         id: row.0.clone(),
@@ -1452,4 +1642,332 @@ async fn summary_in(conn: &mut AnyConnection, community: &str) -> Outcome<Commun
         description,
         members: members as u32,
     })
+}
+
+/// Requests that arrive at the same moment, on purpose. Each test fires a
+/// crowd of them at once and then checks what the database says.
+#[cfg(test)]
+mod races {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use selfchat_proto::identity::DeviceKey;
+    use tokio::task::JoinSet;
+
+    use super::*;
+
+    const OWNER: &str = "owner";
+
+    async fn setup() -> (tempfile::TempDir, Arc<Db>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(None, dir.path()).await.unwrap());
+        let token = db.new_owner_token(Duration::from_secs(60)).await.unwrap();
+        let key = DeviceKey::generate().public().encode();
+        let summary = db
+            .create_community(&token, &key, "Book club", OWNER)
+            .await
+            .unwrap();
+        (dir, db, summary.id)
+    }
+
+    async fn invite(db: &Db, community: &str, max_uses: Option<u32>) -> String {
+        db.create_invite(community, OWNER, max_uses, None)
+            .await
+            .unwrap()
+            .code
+    }
+
+    async fn general(db: &Db, community: &str) -> String {
+        let (id,): (String,) = sqlx::query_as("SELECT id FROM channels WHERE community = $1")
+            .bind(community)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn member_count(db: &Db, community: &str) -> i64 {
+        db.summary(community).await.unwrap().members as i64
+    }
+
+    async fn all_events(db: &Db, community: &str) -> Vec<LiveEvent> {
+        db.events_after(0, &[community.to_string()], 100_000)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invite_with_a_limit_is_used_no_more_than_that() {
+        let (_dir, db, community) = setup().await;
+        let code = invite(&db, &community, Some(3)).await;
+        let mut set = JoinSet::new();
+        for i in 0..20 {
+            let (db, code) = (db.clone(), code.clone());
+            set.spawn(async move { db.join(&code, &format!("guest{i}")).await });
+        }
+        let mut joined = 0;
+        while let Some(done) = set.join_next().await {
+            match done.unwrap() {
+                Ok((_, Some(_))) => joined += 1,
+                Ok((_, None)) => panic!("nobody was in already"),
+                Err(Fail::Refused(Code::Expired, _)) => {}
+                Err(_) => panic!("only used-up refusals expected"),
+            }
+        }
+        assert_eq!(joined, 3);
+        assert_eq!(member_count(&db, &community).await, 4);
+        let (uses,): (i64,) = sqlx::query_as("SELECT uses FROM invites WHERE code = $1")
+            .bind(&code)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(uses, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_same_person_joining_twice_at_once_joins_once() {
+        let (_dir, db, community) = setup().await;
+        let code = invite(&db, &community, Some(1)).await;
+        let mut set = JoinSet::new();
+        for _ in 0..8 {
+            let (db, code) = (db.clone(), code.clone());
+            set.spawn(async move { db.join(&code, "carol").await });
+        }
+        let mut new = 0;
+        while let Some(done) = set.join_next().await {
+            // Every request is answered with the community: never an error,
+            // and never a second use of the invite.
+            let (_, event) = done.unwrap().unwrap_or_else(|_| panic!("a request failed"));
+            new += event.is_some() as i32;
+        }
+        assert_eq!(new, 1);
+        assert_eq!(member_count(&db, &community).await, 2);
+        let joins = all_events(&db, &community)
+            .await
+            .iter()
+            .filter(|e| matches!(e.event, EventKind::MemberJoined { .. }))
+            .count();
+        assert_eq!(joins, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ban_and_a_join_at_once_never_leave_a_banned_member() {
+        let (_dir, db, community) = setup().await;
+        let code = invite(&db, &community, None).await;
+        for round in 0..25 {
+            let who = format!("guest{round}");
+            let (a, b) = (db.clone(), db.clone());
+            let (join_code, join_who) = (code.clone(), who.clone());
+            let (c, ban_who) = (community.clone(), who.clone());
+            let joining = tokio::spawn(async move { a.join(&join_code, &join_who).await });
+            let banning = tokio::spawn(async move { b.remove(&c, OWNER, &ban_who, true).await });
+            let _ = joining.await.unwrap();
+            assert!(banning.await.unwrap().is_ok());
+            assert!(
+                db.role(&community, &who).await.unwrap().is_none(),
+                "{who} is banned but a member (round {round})"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn leaving_twice_at_once_is_one_event() {
+        let (_dir, db, community) = setup().await;
+        let code = invite(&db, &community, None).await;
+        db.join(&code, "dave").await.unwrap();
+        let mut set = JoinSet::new();
+        for _ in 0..6 {
+            let (db, community) = (db.clone(), community.clone());
+            set.spawn(async move { db.leave(&community, "dave").await.is_ok() });
+        }
+        let mut left = 0;
+        while let Some(done) = set.join_next().await {
+            left += done.unwrap() as i32;
+        }
+        assert_eq!(left, 1);
+        let events = all_events(&db, &community)
+            .await
+            .iter()
+            .filter(|e| matches!(e.event, EventKind::MemberLeft { .. }))
+            .count();
+        assert_eq!(events, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_same_message_sent_twice_at_once_is_posted_once() {
+        let (_dir, db, community) = setup().await;
+        let channel = general(&db, &community).await;
+        let mut set = JoinSet::new();
+        for _ in 0..10 {
+            let (db, channel) = (db.clone(), channel.clone());
+            set.spawn(async move { db.send(&channel, OWNER, "hello", "n1", None).await });
+        }
+        let (mut ids, mut events) = (HashSet::new(), 0);
+        while let Some(done) = set.join_next().await {
+            let (message, event) = done
+                .unwrap()
+                .unwrap_or_else(|_| panic!("a retry must be answered, not fail"));
+            ids.insert(message.id);
+            events += event.is_some() as i32;
+        }
+        assert_eq!(ids.len(), 1);
+        assert_eq!(events, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn messages_posted_at_once_have_one_order_and_none_are_lost() {
+        let (_dir, db, community) = setup().await;
+        let channel = general(&db, &community).await;
+        let mut set = JoinSet::new();
+        for i in 0..40 {
+            let (db, channel) = (db.clone(), channel.clone());
+            set.spawn(async move {
+                db.send(&channel, OWNER, &format!("m{i}"), &format!("n{i}"), None)
+                    .await
+                    .unwrap_or_else(|_| panic!("send failed"))
+            });
+        }
+        while set.join_next().await.is_some() {}
+        // The order people read in...
+        let (page, _) = db.messages(&channel, OWNER, None, 100).await.unwrap();
+        assert_eq!(page.len(), 40);
+        let read_ids: Vec<String> = page.iter().rev().map(|m| m.id.clone()).collect();
+        // ...is the order the events were numbered in, and no two messages
+        // share a time.
+        let events: Vec<String> = all_events(&db, &community)
+            .await
+            .into_iter()
+            .filter_map(|e| match e.event {
+                EventKind::MessageNew { message } => Some(message.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, read_ids);
+        let times: HashSet<i64> = page.iter().map(|m| m.sent_at).collect();
+        assert_eq!(times.len(), 40);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn someone_removed_while_posting_cant_post_after_it() {
+        for round in 0..10 {
+            let (_dir, db, community) = setup().await;
+            let channel = general(&db, &community).await;
+            let code = invite(&db, &community, None).await;
+            db.join(&code, "erin").await.unwrap();
+            let mut set = JoinSet::new();
+            for i in 0..10 {
+                let (db, channel) = (db.clone(), channel.clone());
+                set.spawn(async move {
+                    let _ = db
+                        .send(&channel, "erin", "hi", &format!("n{i}"), None)
+                        .await;
+                });
+            }
+            let (db2, c2) = (db.clone(), community.clone());
+            set.spawn(async move {
+                db2.remove(&c2, OWNER, "erin", false).await.unwrap();
+            });
+            while set.join_next().await.is_some() {}
+            let mut removed = false;
+            for e in all_events(&db, &community).await {
+                match e.event {
+                    EventKind::MemberLeft { .. } => removed = true,
+                    EventKind::MessageNew { .. } => {
+                        assert!(!removed, "a message after the removal (round {round})")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(removed);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn channels_created_at_once_get_their_own_places() {
+        let (_dir, db, community) = setup().await;
+        let mut set = JoinSet::new();
+        for i in 0..12 {
+            let (db, community) = (db.clone(), community.clone());
+            set.spawn(async move {
+                db.create_channel(&community, OWNER, &format!("c{i}"), ChannelKind::Text, None)
+                    .await
+                    .unwrap_or_else(|_| panic!("create failed"));
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let positions: Vec<(i64,)> =
+            sqlx::query_as("SELECT position FROM channels WHERE community = $1 ORDER BY position")
+                .bind(&community)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let positions: Vec<i64> = positions.into_iter().map(|(p,)| p).collect();
+        assert_eq!(positions, (0..13).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn event_numbers_are_unique_and_without_gaps() {
+        let (_dir, db, community) = setup().await;
+        let channel = general(&db, &community).await;
+        let mut set = JoinSet::new();
+        for i in 0..30 {
+            let (db, community, channel) = (db.clone(), community.clone(), channel.clone());
+            set.spawn(async move {
+                let done = if i % 3 == 0 {
+                    db.create_category(&community, OWNER, &format!("k{i}"))
+                        .await
+                        .map(|_| ())
+                } else {
+                    db.send(&channel, OWNER, "x", &format!("n{i}"), None)
+                        .await
+                        .map(|_| ())
+                };
+                assert!(done.is_ok(), "a change failed");
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let ids: Vec<u64> = all_events(&db, &community)
+            .await
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids, sorted);
+        // 10 categories (two events each) and 20 messages.
+        assert_eq!(ids.len(), 40);
+        assert_eq!(ids.last().unwrap() - ids.first().unwrap() + 1, 40);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_deleted_while_being_posted_in_is_refused_not_broken() {
+        let (_dir, db, community) = setup().await;
+        let (channel, _) = db
+            .create_channel(&community, OWNER, "extra", ChannelKind::Text, None)
+            .await
+            .unwrap();
+        let mut set = JoinSet::new();
+        for i in 0..10 {
+            let (db, id) = (db.clone(), channel.id.clone());
+            set.spawn(async move {
+                match db.send(&id, OWNER, "hi", &format!("n{i}"), None).await {
+                    Ok(_) | Err(Fail::Refused(Code::NotFound, _)) => {}
+                    Err(_) => panic!("only a refusal is fine"),
+                }
+            });
+        }
+        let (db2, id) = (db.clone(), channel.id.clone());
+        set.spawn(async move {
+            assert!(db2.delete_channel(&id, OWNER).await.is_ok());
+        });
+        while set.join_next().await.is_some() {}
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM messages WHERE channel = $1")
+            .bind(&channel.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
 }
