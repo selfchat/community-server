@@ -15,6 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::db::Db;
 use crate::endpoint::id_string;
+use crate::files::Files;
 use crate::hub::Hub;
 use crate::store::{now_ms, Fail, Outcome};
 use crate::voice::Voice;
@@ -24,20 +25,31 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Events sent per page while catching up.
 const CATCH_UP_PAGE: u32 = 500;
 /// What this server can do, for [`ServerInfo::features`].
-const FEATURES: &[&str] = &["communities", "invites", "live", "voice"];
+const FEATURES: &[&str] = &[
+    "communities",
+    "invites",
+    "live",
+    "voice",
+    "files",
+    "pins",
+    "mentions",
+];
 
 /// Everything connections share.
 pub struct Server {
     pub db: Arc<Db>,
     pub hub: Hub,
     pub voice: Voice,
+    /// Files in messages.
+    pub files: Files,
     limiter: Limiter,
 }
 
 impl Server {
-    pub fn new(db: Arc<Db>) -> Self {
+    pub fn new(db: Arc<Db>, files: Files) -> Self {
         Self {
             db,
+            files,
             hub: Hub::default(),
             voice: Voice::default(),
             limiter: Limiter::default(),
@@ -134,19 +146,141 @@ async fn stream(
             "This community server doesn't know that request. It may need updating.",
         ),
         Some(Req::Subscribe { after }) => return subscribe(send, after, server, session).await,
+        Some(Req::Download { file }) => return download(send, &file, server, session).await,
+        Some(Req::Upload {
+            channel,
+            name,
+            mime,
+            size,
+            width,
+            height,
+        }) => {
+            let upload = Upload {
+                channel,
+                name,
+                mime,
+                size,
+                width,
+                height,
+            };
+            match receive(&mut recv, upload, server, session).await {
+                Ok(file) => Res::Uploaded { file },
+                Err(fail) => refusal(fail),
+            }
+        }
         Some(req) => match answer(req, server, session).await {
             Ok(res) => res,
-            Err(Fail::Refused(code, message)) => Res::Error { message, code },
-            Err(Fail::Server(e)) => {
-                tracing::warn!(error = %e, "a request failed");
-                error(
-                    Code::Server,
-                    "Something went wrong on the community server. Try again in a moment.",
-                )
-            }
+            Err(fail) => refusal(fail),
         },
     };
     write(&mut send, &response).await?;
+    send.finish()?;
+    Ok(())
+}
+
+fn refusal(fail: Fail) -> Res {
+    match fail {
+        Fail::Refused(code, message) => Res::Error { message, code },
+        Fail::Server(e) => {
+            tracing::warn!(error = %e, "a request failed");
+            error(
+                Code::Server,
+                "Something went wrong on the community server. Try again in a moment.",
+            )
+        }
+    }
+}
+
+/// What an upload says about its file.
+struct Upload {
+    channel: String,
+    name: String,
+    mime: String,
+    size: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// An upload: checked, its bytes read from the stream, then kept.
+async fn receive(
+    recv: &mut RecvStream,
+    up: Upload,
+    server: &Server,
+    session: &Session,
+) -> Result<selfchat_proto::community::CommunityFile, Fail> {
+    let me = signed_in(session)?;
+    limit(server, me, Action::Message)?;
+    let (community, name, mime) = server
+        .db
+        .check_upload(&up.channel, me, &up.name, &up.mime, up.size)
+        .await?;
+    let id = crate::store::new_id();
+    if let Err(e) = server.files.receive(&id, recv, up.size).await {
+        tracing::debug!(error = %e, "an upload didn't finish");
+        return Err(Fail::Refused(
+            Code::Invalid,
+            "The file didn't finish uploading. Try again.".into(),
+        ));
+    }
+    let added = server
+        .db
+        .add_file(
+            &id,
+            &community,
+            &up.channel,
+            me,
+            &name,
+            &mime,
+            up.size,
+            up.width,
+            up.height,
+        )
+        .await;
+    match added {
+        Ok(file) => {
+            server.files.keep(&id).await?;
+            Ok(file)
+        }
+        Err(fail) => {
+            server.files.discard(&id).await;
+            Err(fail)
+        }
+    }
+}
+
+/// A download: the file's frame, then its bytes.
+async fn download(
+    mut send: SendStream,
+    id: &str,
+    server: &Server,
+    session: &Session,
+) -> anyhow::Result<()> {
+    let found = match signed_in(session) {
+        Ok(me) => server.db.file_for(id, me).await,
+        Err(fail) => Err(fail),
+    };
+    let file = match found {
+        Ok(file) if server.files.has(&file.id) => file,
+        Ok(_) => {
+            write(
+                &mut send,
+                &error(
+                    Code::NotFound,
+                    "That file is gone from the community server.",
+                ),
+            )
+            .await?;
+            send.finish()?;
+            return Ok(());
+        }
+        Err(fail) => {
+            write(&mut send, &refusal(fail)).await?;
+            send.finish()?;
+            return Ok(());
+        }
+    };
+    write(&mut send, &Res::File { file: file.clone() }).await?;
+    server.files.send(&file.id, file.size, &mut send).await?;
     send.finish()?;
     Ok(())
 }
@@ -346,11 +480,21 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             text,
             nonce,
             reply_to,
+            files,
+            mentions,
         } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Message)?;
             let (message, event) = db
-                .send(&channel, me, &text, &nonce, reply_to.as_deref())
+                .send(
+                    &channel,
+                    me,
+                    &text,
+                    &nonce,
+                    reply_to.as_deref(),
+                    &files,
+                    &mentions,
+                )
                 .await?;
             hub.publish_all(event);
             Res::Message { message }
@@ -369,6 +513,21 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             limit(server, me, Action::Message)?;
             hub.publish_all(db.react(&message, me, &emoji, on).await?);
             Res::Ok
+        }
+        Req::Pin { message, on } => {
+            hub.publish_all(db.pin(&message, signed_in(session)?, on).await?);
+            Res::Ok
+        }
+        Req::Pins { channel } => Res::Messages {
+            messages: db.pins(&channel, signed_in(session)?).await?,
+            more: false,
+        },
+        // Both use the stream itself; `stream` answers them.
+        Req::Upload { .. } | Req::Download { .. } => {
+            return Err(Fail::Refused(
+                Code::Invalid,
+                "Send that on a stream of its own.".into(),
+            ))
         }
         Req::Typing { channel } => {
             let me = signed_in(session)?;

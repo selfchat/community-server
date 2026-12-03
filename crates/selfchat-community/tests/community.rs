@@ -10,6 +10,7 @@ use iroh::endpoint::{presets, Connection, RecvStream};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use selfchat_community::db::Db;
 use selfchat_community::endpoint::{CommunityEndpoint, EndpointConfig, ALPN};
+use selfchat_community::files::Files;
 use selfchat_community::key;
 use selfchat_community::serve::Server;
 use selfchat_proto::call::AudioPacket;
@@ -27,6 +28,14 @@ struct TestServer {
     _dir: tempfile::TempDir,
     db: Arc<Db>,
     endpoint: CommunityEndpoint,
+    files: Files,
+}
+
+impl TestServer {
+    /// Tidies the files folder as the server does every hour.
+    async fn files_swept(&self) -> usize {
+        self.files.sweep(&self.db).await.unwrap()
+    }
 }
 
 /// SQLite in a temporary folder, or with `SELFCHAT_TEST_POSTGRES_URL` set,
@@ -51,12 +60,16 @@ async fn server_with(setup: impl FnOnce(Server) -> Server) -> TestServer {
     };
     let endpoint = CommunityEndpoint::start(
         key::load_or_make(dir.path()).unwrap(),
-        Arc::new(setup(Server::new(db.clone()))),
+        Arc::new(setup(Server::new(
+            db.clone(),
+            Files::new(dir.path().join("files")).unwrap(),
+        ))),
         cfg,
     )
     .await
     .unwrap();
     TestServer {
+        files: Files::new(dir.path().join("files")).unwrap(),
         _dir: dir,
         db,
         endpoint,
@@ -275,12 +288,217 @@ async fn send(app: &App, channel: &str, text: &str, nonce: &str) -> String {
             text: text.into(),
             nonce: nonce.into(),
             reply_to: None,
+            files: vec![],
+            mentions: vec![],
         })
         .await
     {
         Res::Message { message } => message.id,
         other => panic!("{other:?}"),
     }
+}
+
+impl App {
+    /// Uploads `bytes` as a file for `channel`.
+    async fn upload(&self, channel: &str, name: &str, bytes: &[u8]) -> Res {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        let req = Req::Upload {
+            channel: channel.into(),
+            name: name.into(),
+            mime: "image/png".into(),
+            size: bytes.len() as u64,
+            width: Some(2),
+            height: Some(1),
+        };
+        send.write_all(&encode_frame(&req).unwrap()).await.unwrap();
+        // A refused upload may stop reading before every byte is sent.
+        let _ = send.write_all(bytes).await;
+        let _ = send.finish();
+        read(&mut recv).await
+    }
+
+    /// Downloads a file: its frame, then its bytes.
+    async fn download(&self, file: &str) -> Result<Vec<u8>, Code> {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        send.write_all(&encode_frame(&Req::Download { file: file.into() }).unwrap())
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        match read::<Res>(&mut recv).await {
+            Res::File { file } => {
+                let mut bytes = vec![0u8; file.size as usize];
+                recv.read_exact(&mut bytes).await.unwrap();
+                Ok(bytes)
+            }
+            Res::Error { code, .. } => Err(code),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn files_pins_and_mentions() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let bob = App::new(&server).await;
+    let carol = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let channel = general(&community);
+    join(
+        &bob,
+        &invite_code(&alice, &community.summary.id, None).await,
+    )
+    .await;
+
+    // Bob uploads a picture and sends it with a mention of Alice (and of
+    // Carol, who isn't in the community, so she's left out).
+    let picture: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let file = match bob.upload(&channel, "dir/photo.png", &picture).await {
+        Res::Uploaded { file } => file,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        (file.name.as_str(), file.size, file.width),
+        ("photo.png", 300_000, Some(2))
+    );
+    // Until it's in a message, only Bob can fetch it.
+    assert_eq!(alice.download(&file.id).await, Err(Code::NotFound));
+    let message = match bob
+        .ok(Req::Send {
+            channel: channel.clone(),
+            text: String::new(),
+            nonce: "n1".into(),
+            reply_to: None,
+            files: vec![file.id.clone()],
+            mentions: vec![alice.id(), carol.id()],
+        })
+        .await
+    {
+        Res::Message { message } => message,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(message.files, vec![file.clone()]);
+    assert_eq!(message.mentions, vec![alice.id()]);
+    assert_eq!(alice.download(&file.id).await.unwrap(), picture);
+    assert_eq!(
+        carol.download(&file.id).await,
+        Err(Code::NotFound),
+        "not in the community"
+    );
+    // A file goes in one message only.
+    bob.refused(
+        Req::Send {
+            channel: channel.clone(),
+            text: "again".into(),
+            nonce: "n2".into(),
+            reply_to: None,
+            files: vec![file.id.clone()],
+            mentions: vec![],
+        },
+        Code::NotFound,
+    )
+    .await;
+    // The history has it all.
+    match alice
+        .ok(Req::Messages {
+            channel: channel.clone(),
+            before: None,
+            limit: 10,
+        })
+        .await
+    {
+        Res::Messages { messages, .. } => {
+            assert_eq!(messages[0].files, vec![file.clone()]);
+            assert_eq!(messages[0].mentions, vec![alice.id()]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Too big is refused before any bytes are read.
+    match bob
+        .ask(Req::Upload {
+            channel: channel.clone(),
+            name: "big".into(),
+            mime: "x/y".into(),
+            size: 200 * 1024 * 1024,
+            width: None,
+            height: None,
+        })
+        .await
+    {
+        Res::Error { code, .. } => assert_eq!(code, Code::Invalid),
+        other => panic!("{other:?}"),
+    }
+
+    // Pins: owners and moderators only, with an event and a list.
+    let mut live = bob.subscribe(server.db.latest_event().await.unwrap()).await;
+    bob.refused(
+        Req::Pin {
+            message: message.id.clone(),
+            on: true,
+        },
+        Code::NotAllowed,
+    )
+    .await;
+    alice
+        .ok(Req::Pin {
+            message: message.id.clone(),
+            on: true,
+        })
+        .await;
+    match next_event(&mut live).await.event {
+        EventKind::MessagePinned { message: m } => assert_eq!(m.pinned.unwrap().by, alice.id()),
+        other => panic!("{other:?}"),
+    }
+    let text = send(&alice, &channel, "Meeting on the 14th", "a1").await;
+    next_event(&mut live).await;
+    alice
+        .ok(Req::Pin {
+            message: text.clone(),
+            on: true,
+        })
+        .await;
+    next_event(&mut live).await;
+    match bob
+        .ok(Req::Pins {
+            channel: channel.clone(),
+        })
+        .await
+    {
+        Res::Messages { messages, more } => {
+            assert!(!more);
+            let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec![text.as_str(), message.id.as_str()],
+                "newest pin first"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    alice
+        .ok(Req::Pin {
+            message: text.clone(),
+            on: false,
+        })
+        .await;
+    match bob
+        .ok(Req::Pins {
+            channel: channel.clone(),
+        })
+        .await
+    {
+        Res::Messages { messages, .. } => assert_eq!(messages.len(), 1),
+        other => panic!("{other:?}"),
+    }
+
+    // Deleting the message takes its file with it.
+    alice
+        .ok(Req::Delete {
+            message: message.id.clone(),
+        })
+        .await;
+    assert_eq!(server.files_swept().await, 1);
+    assert_eq!(bob.download(&file.id).await, Err(Code::NotFound));
 }
 
 #[tokio::test]

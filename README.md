@@ -18,11 +18,11 @@ without.
   choose. Up to 25 people per voice channel.
 
 It's being built in Phase 5: Communities (the plan is selfchat/client#177).
-The server holds communities, channels, categories, messages, members and
-invites, signs people in with their selfchat identity, sends changes live,
-and passes voice on in voice channels, over the community protocol
-(`selfchat_proto::community`). Roles, signed history and uploads come
-next.
+The server holds communities, channels, categories, messages (with files,
+mentions and pinned messages), members and invites, signs people in with
+their selfchat identity, sends changes live, and passes voice on in voice
+channels, over the community protocol (`selfchat_proto::community`). Roles
+and signed history come next.
 
 ```sh
 selfchat-community run          # start the server
