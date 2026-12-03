@@ -7,7 +7,7 @@
 # For PostgreSQL instead of SQLite, add docker-compose.postgres.yml:
 #   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 #
-# To build the image from a checkout of selfchat/community instead of
+# To build the image from a checkout of selfchat/community-server instead of
 # pulling it, add docker-compose.build.yml.
 
 services:

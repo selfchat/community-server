@@ -32,7 +32,7 @@ selfchat-community status       # what it holds
 
 Pushing a `v*` tag publishes a release: the static Linux binaries and the
 Docker image `ghcr.io/selfchat/community` are built and published by
-[selfchat/community-releases](https://github.com/selfchat/community-releases),
+[selfchat/community-server-releases](https://github.com/selfchat/community-server-releases),
 as `community-vX.Y.Z` releases (`.github/workflows/release.yml` pushes the
 tag there).
 

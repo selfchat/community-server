@@ -1,6 +1,6 @@
 # Working on selfchat
 
-These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community** (the community server) and **selfchat/gif-relay** (the GIF relay), and
+These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community-server** (the community server) and **selfchat/gif-relay** (the GIF relay), and
 **selfchat/client-releases** and **selfchat/mailbox-server-releases**, which build
 the public downloads.
 
@@ -70,7 +70,7 @@ Phase 4: Calls, and so on), with the same names in every repository. Each issue 
 ## Protocol changes
 
 `selfchat-proto` lives in selfchat/proto. selfchat/mailbox-server,
-selfchat/community, selfchat/gif-relay and the app pin it by tag. The app
+selfchat/community-server, selfchat/gif-relay and the app pin it by tag. The app
 also pins `selfchat-mailbox` from selfchat/mailbox-server, which must be built on
 the same protocol tag, or the app gets two copies of it that don't fit
 together.

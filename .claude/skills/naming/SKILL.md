@@ -11,7 +11,7 @@ crates, tables, commands, env vars), comments, command output, logs,
 issues, pull requests, commits, branch names and release notes.
 
 Keep this file the same in every selfchat repository (selfchat/client,
-selfchat/proto, selfchat/mailbox-server, selfchat/community, selfchat/gif-relay).
+selfchat/proto, selfchat/mailbox-server, selfchat/community-server, selfchat/gif-relay).
 To add or change a word, change it here in all of them, alongside the
 code that needs it.
 
@@ -42,7 +42,7 @@ code that needs it.
 | **selfchat** | The project and the app. Always lower case, even starting a sentence ("selfchat updates itself"). | Selfchat, SelfChat, self chat |
 | **the app** | selfchat on a computer or phone. Its repository is selfchat/client; that's a repository name only. | the client, the desktop client |
 | **selfchat-server** | The mailbox server program: one binary and one Docker image (`ghcr.io/selfchat/server`), from selfchat/mailbox-server. | the node, the backend, the daemon |
-| **selfchat-community** | The community server program: its own binary and Docker image (`ghcr.io/selfchat/community`), from selfchat/community. Run it beside a mailbox server for both. | community mode, the community backend |
+| **selfchat-community** | The community server program: its own binary and Docker image (`ghcr.io/selfchat/community`), from selfchat/community-server. Run it beside a mailbox server for both. | community mode, the community backend |
 | **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/mailbox-server-releases. | v0.2.1 in prose, server 0.13 |
 
 ## People and accounts
@@ -139,7 +139,7 @@ communities have voice channels instead.
 
 | Write | Means | Code | Never |
 |---|---|---|---|
-| **community server** | The server that runs communities (selfchat/community). | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
+| **community server** | The server that runs communities (selfchat/community-server). | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
 | **community** | A place for a group of people on a community server: its channels, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
