@@ -1,6 +1,6 @@
 # Working on selfchat as an AI agent
 
-Rules for AI coding agents in every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community** (the community server) and **selfchat/gif-relay** (the GIF relay).
+Rules for AI coding agents in every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community-server** (the community server) and **selfchat/gif-relay** (the GIF relay).
 They add to [CONTRIBUTING.md](CONTRIBUTING.md), which applies to everyone; where
 the two differ, this file wins for agents.
 
@@ -16,7 +16,7 @@ the two differ, this file wins for agents.
   - every area it touches. selfchat/client: `area:core`, `area:ui`,
     `area:shell`, `area:ci`, `area:web`, `area:mobile`. selfchat/proto:
     `area:proto`, `area:ci`. selfchat/mailbox-server: `area:node`, `area:push`,
-    `area:deploy`, `area:ci`. selfchat/community: `area:community`,
+    `area:deploy`, `area:ci`. selfchat/community-server: `area:community`,
     `area:deploy`, `area:ci`. selfchat/gif-relay: `area:gifs`,
     `area:deploy`, `area:ci`;
   - selfchat/client only: `release:minor` or `release:major` when the change is
@@ -131,7 +131,7 @@ change you made is fine.
 - selfchat/client: `cargo test --workspace`, `cargo clippy --workspace
   --all-targets`, `pnpm typecheck`. After changing Tauri commands or shared
   types, run `pnpm bindings` and commit `src/app/core/bindings.ts`.
-- selfchat/proto, selfchat/mailbox-server, selfchat/community and
+- selfchat/proto, selfchat/mailbox-server, selfchat/community-server and
   selfchat/gif-relay: `cargo test --workspace`, `cargo clippy --workspace
   --all-targets`. In selfchat/proto, after changing API types, run
   `cargo run -p selfchat-proto --features specta --bin export-api-types`

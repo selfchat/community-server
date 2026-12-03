@@ -15,7 +15,7 @@ and groups never go through a community server.
 ## 1. Start it
 
 Download `docker-compose.yml` from the newest release on
-[selfchat/community-releases](https://github.com/selfchat/community-releases/releases),
+[selfchat/community-server-releases](https://github.com/selfchat/community-server-releases/releases),
 then, in the same folder:
 
 ```sh
@@ -33,7 +33,7 @@ docker run -d --name selfchat-community --restart unless-stopped --network host 
 ### From a checkout
 
 To try changes before they're released, build the image from a checkout of
-selfchat/community instead of pulling it:
+selfchat/community-server instead of pulling it:
 
 ```sh
 cd deploy
