@@ -7,9 +7,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use rand::RngCore;
 use selfchat_proto::community::{
-    limits, Category, Channel, ChannelKind, CommunityErrorCode as Code, CommunityState,
-    CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory, LiveEvent, Member,
-    Message, Reaction, Role,
+    limits, Category, Channel, ChannelKind, CommunityErrorCode as Code, CommunityFile,
+    CommunityState, CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory,
+    LiveEvent, Member, Message, Pinned, Reaction, Role,
 };
 use selfchat_proto::identity::IdentityId;
 use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
@@ -245,6 +245,17 @@ async fn reactions_in(conn: &mut AnyConnection, message: &str) -> Outcome<Vec<Re
     Ok(group_reactions(rows))
 }
 
+/// A message's files, in order, inside a transaction.
+async fn files_in(conn: &mut AnyConnection, message: &str) -> Outcome<Vec<CommunityFile>> {
+    let rows: Vec<FileRow> = sqlx::query_as(sql(format!(
+        "SELECT {FILE_COLUMNS} FROM files WHERE message = $1 ORDER BY position"
+    )))
+    .bind(message)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.iter().map(file_from).collect())
+}
+
 /// An invite's community, uses, use limit, expiry and whether it was revoked.
 type InviteState = (String, i64, Option<i64>, Option<i64>, i64);
 /// An invite's code, maker, uses, use limit and expiry.
@@ -272,8 +283,78 @@ type MessageRow = (
     Option<String>,
     i64,
     Option<i64>,
+    String,
+    Option<String>,
+    Option<i64>,
 );
-const MESSAGE_COLUMNS: &str = "id, channel, author, text, nonce, reply_to, sent_at, edited_at";
+const MESSAGE_COLUMNS: &str =
+    "id, channel, author, text, nonce, reply_to, sent_at, edited_at, mentions, pinned_by, pinned_at";
+
+type FileRow = (String, String, String, i64, Option<i64>, Option<i64>);
+/// A file's row, then its community, message and uploader.
+type OwnedFileRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    String,
+    Option<String>,
+    String,
+);
+const FILE_COLUMNS: &str = "id, name, mime, size, width, height";
+
+fn file_from(row: &FileRow) -> CommunityFile {
+    CommunityFile {
+        id: row.0.clone(),
+        name: row.1.clone(),
+        mime: row.2.clone(),
+        size: row.3.max(0) as u64,
+        width: row.4.map(|w| w as u32),
+        height: row.5.map(|h| h as u32),
+    }
+}
+
+/// How long an uploaded file waits for a message to carry it.
+pub const STRAY_FILE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A file's name: no folders, no control characters, not too long.
+fn clean_file_name(name: &str) -> Outcome<String> {
+    let name: String = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        return refuse(Code::Invalid, "The file needs a name.");
+    }
+    if name.chars().count() > limits::FILE_NAME {
+        return refuse(Code::Invalid, "That file's name is too long.");
+    }
+    Ok(name.to_string())
+}
+
+/// A file's type: `type/subtype`, or a plain download when it isn't one.
+fn clean_mime(mime: &str) -> String {
+    let mime = mime.trim().to_ascii_lowercase();
+    let ok = mime.len() <= 100
+        && mime.split_once('/').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && mime
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/.+-_".contains(c))
+        });
+    if ok {
+        mime
+    } else {
+        "application/octet-stream".into()
+    }
+}
 
 impl Db {
     // Members and roles -------------------------------------------------------
@@ -1194,10 +1275,11 @@ impl Db {
         };
         let more = rows.len() as i64 > limit;
         let rows = &rows[..rows.len().min(limit as usize)];
-        Ok((self.with_reactions(rows).await?, more))
+        Ok((self.with_extras(rows).await?, more))
     }
 
-    async fn with_reactions(&self, rows: &[MessageRow]) -> Outcome<Vec<Message>> {
+    /// Messages with their reactions and files.
+    async fn with_extras(&self, rows: &[MessageRow]) -> Outcome<Vec<Message>> {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let reactions: Vec<(String, String)> = sqlx::query_as(
@@ -1206,9 +1288,191 @@ impl Db {
             .bind(&row.0)
             .fetch_all(self.pool())
             .await?;
-            out.push(message_from(row, group_reactions(reactions)));
+            let files: Vec<FileRow> = sqlx::query_as(sql(format!(
+                "SELECT {FILE_COLUMNS} FROM files WHERE message = $1 ORDER BY position"
+            )))
+            .bind(&row.0)
+            .fetch_all(self.pool())
+            .await?;
+            out.push(message_from(
+                row,
+                group_reactions(reactions),
+                files.iter().map(file_from).collect(),
+            ));
         }
         Ok(out)
+    }
+
+    /// A channel's pinned messages, newest pin first.
+    pub async fn pins(&self, channel: &str, by: &str) -> Outcome<Vec<Message>> {
+        self.channel_for(channel, by).await?;
+        let rows: Vec<MessageRow> = sqlx::query_as(sql(format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel = $1 AND pinned_at IS NOT NULL \
+             ORDER BY pinned_at DESC, id DESC LIMIT $2"
+        )))
+        .bind(channel)
+        .bind(limits::PAGE as i64)
+        .fetch_all(self.pool())
+        .await?;
+        self.with_extras(&rows).await
+    }
+
+    /// Pins or unpins a message, as owner or moderator. Doing what's
+    /// already done changes nothing and sends no event.
+    pub async fn pin(&self, id: &str, by: &str, on: bool) -> Outcome<Option<LiveEvent>> {
+        let message = self.message(id).await?;
+        let community = self.channel_community(&message.channel).await?;
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        let Some(role) = role_in(conn, &community, by).await? else {
+            return refuse(Code::NotFound, "There's no such channel.");
+        };
+        if !can_manage(role) {
+            return refuse(
+                Code::NotAllowed,
+                "Only the owner and moderators can pin messages.",
+            );
+        }
+        let changed = if on {
+            sqlx::query("UPDATE messages SET pinned_by = $1, pinned_at = $2 WHERE id = $3 AND pinned_at IS NULL")
+                .bind(by)
+                .bind(now_ms())
+                .bind(id)
+                .execute(&mut *conn)
+                .await?
+        } else {
+            sqlx::query("UPDATE messages SET pinned_by = NULL, pinned_at = NULL WHERE id = $1 AND pinned_at IS NOT NULL")
+                .bind(id)
+                .execute(&mut *conn)
+                .await?
+        };
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row: MessageRow = sqlx::query_as(sql(format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let message = message_from(
+            &row,
+            reactions_in(conn, id).await?,
+            files_in(conn, id).await?,
+        );
+        let event = record(conn, &community, EventKind::MessagePinned { message }).await?;
+        tx.commit().await?;
+        Ok(Some(event))
+    }
+
+    // Files -------------------------------------------------------------------
+
+    /// Checks an upload before its bytes arrive: you're in the channel's
+    /// community, and the file isn't too big. Returns its clean name and type.
+    pub async fn check_upload(
+        &self,
+        channel: &str,
+        by: &str,
+        name: &str,
+        mime: &str,
+        size: u64,
+    ) -> Outcome<(String, String, String)> {
+        let (community, _) = self.channel_for(channel, by).await?;
+        if size > limits::FILE {
+            return refuse(
+                Code::Invalid,
+                "That file is too big: files can be up to 100 MB.",
+            );
+        }
+        Ok((community, clean_file_name(name)?, clean_mime(mime)))
+    }
+
+    /// Keeps a file that has arrived, waiting for a message to carry it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_file(
+        &self,
+        id: &str,
+        community: &str,
+        channel: &str,
+        by: &str,
+        name: &str,
+        mime: &str,
+        size: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Outcome<CommunityFile> {
+        sqlx::query(
+            "INSERT INTO files (id, community, channel, uploader, message, position, name, mime, size, width, height, created_at) \
+             VALUES ($1, $2, $3, $4, NULL, 0, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(id)
+        .bind(community)
+        .bind(channel)
+        .bind(by)
+        .bind(name)
+        .bind(mime)
+        .bind(size as i64)
+        .bind(width.map(i64::from))
+        .bind(height.map(i64::from))
+        .bind(now_ms())
+        .execute(self.pool())
+        .await?;
+        Ok(CommunityFile {
+            id: id.into(),
+            name: name.into(),
+            mime: mime.into(),
+            size,
+            width,
+            height,
+        })
+    }
+
+    /// A file in a message, for someone in its community.
+    pub async fn file_for(&self, id: &str, by: &str) -> Outcome<CommunityFile> {
+        let row: Option<OwnedFileRow> = sqlx::query_as(sql(format!(
+            "SELECT {FILE_COLUMNS}, community, message, uploader FROM files WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some((fid, name, mime, size, width, height, community, message, uploader)) = row else {
+            return refuse(Code::NotFound, "There's no such file.");
+        };
+        // Until it's in a message, only whoever uploaded it.
+        let allowed = match message {
+            Some(_) => self.role(&community, by).await?.is_some(),
+            None => uploader == by,
+        };
+        if !allowed {
+            return refuse(Code::NotFound, "There's no such file.");
+        }
+        Ok(file_from(&(fid, name, mime, size, width, height)))
+    }
+
+    /// Files no message took within [`STRAY_FILE_MS`]: their rows go, and
+    /// the ids come back so their bytes can go too.
+    pub async fn drop_stray_files(&self) -> Outcome<Vec<String>> {
+        let before = now_ms() - STRAY_FILE_MS;
+        let ids: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM files WHERE message IS NULL AND created_at < $1")
+                .bind(before)
+                .fetch_all(self.pool())
+                .await?;
+        sqlx::query("DELETE FROM files WHERE message IS NULL AND created_at < $1")
+            .bind(before)
+            .execute(self.pool())
+            .await?;
+        Ok(ids.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Whether a file is still kept (in a message, or waiting for one).
+    pub async fn file_exists(&self, id: &str) -> Outcome<bool> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT id FROM files WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(row.is_some())
     }
 
     async fn message(&self, id: &str) -> Outcome<Message> {
@@ -1222,13 +1486,14 @@ impl Db {
             return refuse(Code::NotFound, "There's no such message.");
         };
         Ok(self
-            .with_reactions(std::slice::from_ref(&row))
+            .with_extras(std::slice::from_ref(&row))
             .await?
             .remove(0))
     }
 
     /// Posts a message. The same `nonce` from the same person in the same
     /// channel returns the message already posted, without a second event.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &self,
         channel: &str,
@@ -1236,9 +1501,19 @@ impl Db {
         text: &str,
         nonce: &str,
         reply_to: Option<&str>,
+        files: &[String],
+        mentions: &[String],
     ) -> Outcome<(Message, Option<LiveEvent>)> {
         let community = self.channel_community(channel).await?;
-        let text = clean_message(text)?;
+        // A message of only files needs no words.
+        let text = if files.is_empty() || !text.trim().is_empty() {
+            clean_message(text)?
+        } else {
+            String::new()
+        };
+        if files.len() > limits::FILES {
+            return refuse(Code::Invalid, "That's too many files for one message.");
+        }
         if nonce.is_empty() || nonce.len() > 64 {
             return refuse(Code::Invalid, "The message needs an id from the app.");
         }
@@ -1282,6 +1557,36 @@ impl Db {
                 return refuse(Code::NotFound, "The message you're replying to is gone.");
             }
         }
+        // Your own uploads to this channel, not in another message yet.
+        let mut carried = Vec::with_capacity(files.len());
+        for id in files {
+            let row: Option<FileRow> = sqlx::query_as(sql(format!(
+                "SELECT {FILE_COLUMNS} FROM files WHERE id = $1 AND channel = $2 AND uploader = $3 AND message IS NULL"
+            )))
+            .bind(id)
+            .bind(channel)
+            .bind(by)
+            .fetch_optional(&mut *conn)
+            .await?;
+            match row {
+                Some(row) if !carried.iter().any(|f: &CommunityFile| &f.id == id) => {
+                    carried.push(file_from(&row))
+                }
+                _ => {
+                    return refuse(
+                        Code::NotFound,
+                        "A file in that message didn't upload. Try sending it again.",
+                    )
+                }
+            }
+        }
+        // Only people in the community, each once.
+        let mut mentioned: Vec<String> = Vec::new();
+        for who in mentions.iter().take(limits::MENTIONS) {
+            if !mentioned.contains(who) && role_in(conn, &community, who).await?.is_some() {
+                mentioned.push(who.clone());
+            }
+        }
         // Strictly after the channel's newest message, so everyone sorts a
         // channel the way its events arrived, even within one millisecond.
         let (newest,): (Option<i64>,) =
@@ -1299,9 +1604,12 @@ impl Db {
             sent_at: now_ms().max(newest.map_or(0, |n| n + 1)),
             edited_at: None,
             reactions: vec![],
+            files: carried,
+            mentions: mentioned,
+            pinned: None,
         };
         sqlx::query(sql(format!(
-            "INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)"
+            "INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, NULL, NULL)"
         )))
         .bind(&message.id)
         .bind(channel)
@@ -1310,8 +1618,17 @@ impl Db {
         .bind(nonce)
         .bind(reply_to)
         .bind(message.sent_at)
+        .bind(serde_json::to_string(&message.mentions)?)
         .execute(&mut *conn)
         .await?;
+        for (i, file) in message.files.iter().enumerate() {
+            sqlx::query("UPDATE files SET message = $1, position = $2 WHERE id = $3")
+                .bind(&message.id)
+                .bind(i as i64)
+                .bind(&file.id)
+                .execute(&mut *conn)
+                .await?;
+        }
         let event = record(
             conn,
             &community,
@@ -1360,7 +1677,8 @@ impl Db {
         .fetch_one(&mut *conn)
         .await?;
         let reactions = reactions_in(conn, id).await?;
-        let edited = message_from(&row, reactions);
+        let files = files_in(conn, id).await?;
+        let edited = message_from(&row, reactions, files);
         let event = record(
             conn,
             &community,
@@ -1560,7 +1878,7 @@ async fn drop_member(
     .await
 }
 
-fn message_from(row: &MessageRow, reactions: Vec<Reaction>) -> Message {
+fn message_from(row: &MessageRow, reactions: Vec<Reaction>, files: Vec<CommunityFile>) -> Message {
     Message {
         id: row.0.clone(),
         channel: row.1.clone(),
@@ -1571,6 +1889,12 @@ fn message_from(row: &MessageRow, reactions: Vec<Reaction>) -> Message {
         sent_at: row.6,
         edited_at: row.7,
         reactions,
+        files,
+        mentions: serde_json::from_str(&row.8).unwrap_or_default(),
+        pinned: match (&row.9, row.10) {
+            (Some(by), Some(at)) => Some(Pinned { by: by.clone(), at }),
+            _ => None,
+        },
     }
 }
 
@@ -1801,7 +2125,10 @@ mod races {
         let mut set = JoinSet::new();
         for _ in 0..10 {
             let (db, channel) = (db.clone(), channel.clone());
-            set.spawn(async move { db.send(&channel, OWNER, "hello", "n1", None).await });
+            set.spawn(async move {
+                db.send(&channel, OWNER, "hello", "n1", None, &[], &[])
+                    .await
+            });
         }
         let (mut ids, mut events) = (HashSet::new(), 0);
         while let Some(done) = set.join_next().await {
@@ -1823,9 +2150,17 @@ mod races {
         for i in 0..40 {
             let (db, channel) = (db.clone(), channel.clone());
             set.spawn(async move {
-                db.send(&channel, OWNER, &format!("m{i}"), &format!("n{i}"), None)
-                    .await
-                    .unwrap_or_else(|_| panic!("send failed"))
+                db.send(
+                    &channel,
+                    OWNER,
+                    &format!("m{i}"),
+                    &format!("n{i}"),
+                    None,
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap_or_else(|_| panic!("send failed"))
             });
         }
         while set.join_next().await.is_some() {}
@@ -1860,7 +2195,7 @@ mod races {
                 let (db, channel) = (db.clone(), channel.clone());
                 set.spawn(async move {
                     let _ = db
-                        .send(&channel, "erin", "hi", &format!("n{i}"), None)
+                        .send(&channel, "erin", "hi", &format!("n{i}"), None, &[], &[])
                         .await;
                 });
             }
@@ -1919,7 +2254,7 @@ mod races {
                         .await
                         .map(|_| ())
                 } else {
-                    db.send(&channel, OWNER, "x", &format!("n{i}"), None)
+                    db.send(&channel, OWNER, "x", &format!("n{i}"), None, &[], &[])
                         .await
                         .map(|_| ())
                 };
@@ -1952,7 +2287,10 @@ mod races {
         for i in 0..10 {
             let (db, id) = (db.clone(), channel.id.clone());
             set.spawn(async move {
-                match db.send(&id, OWNER, "hi", &format!("n{i}"), None).await {
+                match db
+                    .send(&id, OWNER, "hi", &format!("n{i}"), None, &[], &[])
+                    .await
+                {
                     Ok(_) | Err(Fail::Refused(Code::NotFound, _)) => {}
                     Err(_) => panic!("only a refusal is fine"),
                 }

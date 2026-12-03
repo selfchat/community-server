@@ -24,13 +24,15 @@
 //!   someone the owner of a new community
 //! - voice channels: who's in each, and passing everyone's voice on to the
 //!   others ([`voice`])
+//! - files in messages, kept in the data folder ([`files`])
 //!
 //! The protocol is [`selfchat_proto::community`]. Still to come
 //! (selfchat/client#177 has the whole plan): roles beyond owner, moderator
-//! and member, signed history ([`selfchat_proto::event`]) and uploads.
+//! and member, and signed history ([`selfchat_proto::event`]).
 
 pub mod db;
 pub mod endpoint;
+pub mod files;
 pub mod hub;
 pub mod key;
 pub mod serve;

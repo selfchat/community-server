@@ -91,9 +91,10 @@ SQLite server to PostgreSQL arrives later.
 
 ## What to back up
 
-- **`selfchat-community-data`**: the server's key (`server.key`) and, with
-  SQLite, the database (`community.db`). Every invite link carries the
-  key: if it's lost, people can't reach the server at that address again.
+- **`selfchat-community-data`**: the server's key (`server.key`), the
+  files people sent in channels (`files/`) and, with SQLite, the database
+  (`community.db`). Every invite link carries the key: if it's lost,
+  people can't reach the server at that address again.
 - **`selfchat-community-postgres`**, if you use PostgreSQL: the
   communities themselves. Back it up with `pg_dump`, not by copying files
   from a running database.
@@ -102,7 +103,7 @@ SQLite server to PostgreSQL arrives later.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SELFCHAT_DATA_DIR` | `/var/lib/selfchat-community` | The key and the SQLite database |
+| `SELFCHAT_DATA_DIR` | `/var/lib/selfchat-community` | The key, files sent in channels and the SQLite database |
 | `SELFCHAT_DATABASE_URL` | none (SQLite) | `postgres://…` to use PostgreSQL |
 | `SELFCHAT_NO_RELAYS` | off | Don't use public relays: only apps that can reach this machine directly can connect |
 | `RUST_LOG` | `info` | More detail in the logs, e.g. `debug` |

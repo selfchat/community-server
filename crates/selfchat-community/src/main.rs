@@ -14,6 +14,7 @@ use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use selfchat_community::db::{meta, Db};
 use selfchat_community::endpoint::{id_string, CommunityEndpoint, EndpointConfig};
+use selfchat_community::files::Files;
 use selfchat_community::key;
 use selfchat_community::serve::Server;
 use selfchat_proto::community::OwnerLink;
@@ -113,7 +114,23 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<()> {
         relays: !args.no_relays,
         ..Default::default()
     };
-    let endpoint = CommunityEndpoint::start(key, Arc::new(Server::new(db.clone())), cfg).await?;
+    let files = Files::new(cli.data_dir.join("files"))?;
+    let server = Arc::new(Server::new(db.clone(), files));
+    // Uploads no message took, and files whose message was deleted.
+    {
+        let server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                match server.files.sweep(&server.db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(files = n, "threw away files no message holds"),
+                    Err(e) => tracing::warn!(error = %e, "couldn't tidy the files folder"),
+                }
+                tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            }
+        });
+    }
+    let endpoint = CommunityEndpoint::start(key, server, cfg).await?;
 
     // On first start, print an owner link in the logs, so whoever started
     // the server can create the first community without running a command.
