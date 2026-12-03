@@ -87,7 +87,7 @@ impl Default for RunArgs {
 #[tokio::main]
 async fn main() -> Result<()> {
     // iroh's own news only when something's wrong; RUST_LOG for more.
-    let quiet = "info,iroh=warn,iroh_mainline_address_lookup=warn,iroh_mdns_address_lookup=warn,n0_mainline=off,swarm_discovery=warn,sqlx=warn";
+    let quiet = "info,iroh=warn,iroh_mainline_address_lookup=off,iroh_mdns_address_lookup=warn,n0_mainline=off,swarm_discovery=warn,sqlx=warn";
     tracing_subscriber::fmt()
         // An empty RUST_LOG (Compose passes one through) means the default.
         .with_env_filter(

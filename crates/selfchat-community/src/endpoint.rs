@@ -202,28 +202,82 @@ async fn accept_loop(endpoint: Endpoint, server: Arc<Server>) {
     }
 }
 
-/// Whether this machine can reach the Mainline DHT: one ping to its
-/// bootstrap nodes, all at once, waiting a few seconds for any answer.
+/// Whether this machine can use the Mainline DHT. Reaching its bootstrap
+/// nodes isn't enough: some hosts let those through and block the ordinary
+/// nodes behind them. So: ask the bootstrap nodes for some ordinary nodes
+/// (`find_node`), then ping those, and count only their answers.
 async fn dht_reachable() -> bool {
     const BOOTSTRAP: [&str; 3] = [
         "dht.transmissionbt.com:6881",
         "dht.libtorrent.org:25401",
         "router.bittorrent.com:6881",
     ];
-    // A DHT "ping" (KRPC, bencoded).
-    const PING: &[u8] = b"d1:ad2:id20:selfchat-community-0e1:q4:ping1:t2:sc1:y1:qe";
+    // KRPC queries, bencoded.
+    const FIND_NODE: &[u8] = b"d1:ad2:id20:selfchat-community-06:target20:selfchat-community-1e1:q9:find_node1:t2:sf1:y1:qe";
+    const PING: &[u8] = b"d1:ad2:id20:selfchat-community-0e1:q4:ping1:t2:sp1:y1:qe";
+    const WAIT: Duration = Duration::from_secs(5);
     let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
         return false;
     };
-    let mut sent = false;
     for host in BOOTSTRAP {
-        sent |= socket.send_to(PING, host).await.is_ok();
+        let _ = socket.send_to(FIND_NODE, host).await;
     }
-    let mut buf = [0u8; 512];
-    sent && matches!(
-        tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await,
-        Ok(Ok(_))
-    )
+    // Ordinary nodes, from the bootstrap nodes' answers.
+    let mut nodes: Vec<SocketAddr> = Vec::new();
+    let mut buf = [0u8; 1500];
+    let until = tokio::time::Instant::now() + WAIT;
+    while nodes.len() < 8 {
+        match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => nodes.extend(compact_nodes(&buf[..n])),
+            Ok(Err(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    nodes.truncate(8);
+    for node in &nodes {
+        let _ = socket.send_to(PING, node).await;
+    }
+    let until = tokio::time::Instant::now() + WAIT;
+    while !nodes.is_empty() {
+        match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+            Ok(Ok((_, from))) if nodes.contains(&from) => return true,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+/// The IPv4 nodes in a KRPC answer's `nodes` (26 bytes each: a 20-byte id,
+/// then the address and port).
+fn compact_nodes(answer: &[u8]) -> Vec<SocketAddr> {
+    const KEY: &[u8] = b"5:nodes";
+    let Some(at) = answer.windows(KEY.len()).position(|w| w == KEY) else {
+        return Vec::new();
+    };
+    let rest = &answer[at + KEY.len()..];
+    let Some(colon) = rest.iter().position(|&b| b == b':') else {
+        return Vec::new();
+    };
+    let Some(len) = std::str::from_utf8(&rest[..colon])
+        .ok()
+        .and_then(|l| l.parse::<usize>().ok())
+    else {
+        return Vec::new();
+    };
+    let Some(nodes) = rest.get(colon + 1..colon + 1 + len) else {
+        return Vec::new();
+    };
+    nodes
+        .as_chunks::<26>()
+        .0
+        .iter()
+        .map(|n| {
+            let ip = Ipv4Addr::new(n[20], n[21], n[22], n[23]);
+            SocketAddr::from((ip, u16::from_be_bytes([n[24], n[25]])))
+        })
+        .filter(|a| a.port() != 0 && !a.ip().is_unspecified())
+        .collect()
 }
 
 /// Binds the endpoint on `port`, for IPv4 and, where there is one, IPv6
@@ -238,4 +292,27 @@ async fn bind_on(builder: iroh::endpoint::Builder, port: u16) -> anyhow::Result<
         )?
         .bind()
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_compact_nodes() {
+        let mut node = vec![7u8; 20];
+        node.extend([203, 0, 113, 9, 0x1a, 0xe1]);
+        let mut zero = vec![1u8; 20];
+        zero.extend([0, 0, 0, 0, 0, 0]);
+        let mut answer = b"d1:rd2:id20:abcdefghijabcdefghij5:nodes52:".to_vec();
+        answer.extend(&node);
+        answer.extend(&zero);
+        answer.extend(b"e1:t2:sf1:y1:re");
+        assert_eq!(
+            compact_nodes(&answer),
+            ["203.0.113.9:6881".parse().unwrap()]
+        );
+        assert!(compact_nodes(b"d1:rd2:id20:abcdefghijabcdefghije1:y1:re").is_empty());
+        assert!(compact_nodes(b"5:nodes999:short").is_empty());
+    }
 }
