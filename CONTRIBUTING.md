@@ -1,7 +1,7 @@
 # Working on selfchat
 
-These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/server** (the mailbox server and the push relay), **selfchat/community** (the community server) and **selfchat/gif-relay** (the GIF relay), and
-**selfchat/client-releases** and **selfchat/server-releases**, which build
+These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community** (the community server) and **selfchat/gif-relay** (the GIF relay), and
+**selfchat/client-releases** and **selfchat/mailbox-server-releases**, which build
 the public downloads.
 
 ## Picking up work
@@ -69,9 +69,9 @@ Phase 4: Calls, and so on), with the same names in every repository. Each issue 
 
 ## Protocol changes
 
-`selfchat-proto` lives in selfchat/proto. selfchat/server,
+`selfchat-proto` lives in selfchat/proto. selfchat/mailbox-server,
 selfchat/community, selfchat/gif-relay and the app pin it by tag. The app
-also pins `selfchat-mailbox` from selfchat/server, which must be built on
+also pins `selfchat-mailbox` from selfchat/mailbox-server, which must be built on
 the same protocol tag, or the app gets two copies of it that don't fit
 together.
 
@@ -81,7 +81,7 @@ together.
    The tag publishes `@selfchat/server-api`, the API types for the web
    client.
 3. In each repository that uses it, point `selfchat-proto` at the new tag
-   in a pull request. In selfchat/server, tag a release after merging, so
+   in a pull request. In selfchat/mailbox-server, tag a release after merging, so
    the app can pin a `selfchat-mailbox` on the same protocol.
 4. In selfchat/client, pin both tags in one pull request.
 

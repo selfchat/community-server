@@ -41,7 +41,7 @@ To run one with Docker, see [docs/docker.md](docs/docker.md).
 The other parts of selfchat each have their own repository:
 [selfchat/client](https://github.com/selfchat/client) (the app),
 [selfchat/proto](https://github.com/selfchat/proto) (the protocol),
-[selfchat/server](https://github.com/selfchat/server) (the mailbox server
+[selfchat/mailbox-server](https://github.com/selfchat/mailbox-server) (the mailbox server
 and the push relay) and
 [selfchat/gif-relay](https://github.com/selfchat/gif-relay) (the GIF relay).
 

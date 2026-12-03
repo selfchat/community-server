@@ -11,7 +11,7 @@ crates, tables, commands, env vars), comments, command output, logs,
 issues, pull requests, commits, branch names and release notes.
 
 Keep this file the same in every selfchat repository (selfchat/client,
-selfchat/proto, selfchat/server, selfchat/community, selfchat/gif-relay).
+selfchat/proto, selfchat/mailbox-server, selfchat/community, selfchat/gif-relay).
 To add or change a word, change it here in all of them, alongside the
 code that needs it.
 
@@ -41,9 +41,9 @@ code that needs it.
 |---|---|---|
 | **selfchat** | The project and the app. Always lower case, even starting a sentence ("selfchat updates itself"). | Selfchat, SelfChat, self chat |
 | **the app** | selfchat on a computer or phone. Its repository is selfchat/client; that's a repository name only. | the client, the desktop client |
-| **selfchat-server** | The mailbox server program: one binary and one Docker image (`ghcr.io/selfchat/server`), from selfchat/server. | the node, the backend, the daemon |
+| **selfchat-server** | The mailbox server program: one binary and one Docker image (`ghcr.io/selfchat/server`), from selfchat/mailbox-server. | the node, the backend, the daemon |
 | **selfchat-community** | The community server program: its own binary and Docker image (`ghcr.io/selfchat/community`), from selfchat/community. Run it beside a mailbox server for both. | community mode, the community backend |
-| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/server-releases. | v0.2.1 in prose, server 0.13 |
+| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/mailbox-server-releases. | v0.2.1 in prose, server 0.13 |
 
 ## People and accounts
 
@@ -243,7 +243,7 @@ word everywhere else, including the comment next to it.
 | `selfchat/dm/1` | Connection protocol name | device to device | keep |
 | `NodeRequest`, `NodeResponse`, JSON tags | selfchat-proto | mailbox server | keep the JSON; rename the Rust types with a `pub type` alias for the old name |
 | `space` | JSON field of signed events (`selfchat/event/v1`) | community | keep the JSON and the signed text; the Rust field is `community` |
-| `selfchat-node` crate | selfchat/server | mailbox server | rename to `selfchat-mailbox` in one server pull request; the app follows when it next pins the tag |
+| `selfchat-node` crate | selfchat/mailbox-server | mailbox server | rename to `selfchat-mailbox` in one server pull request; the app follows when it next pins the tag |
 | `--mode personal-node`, `SELFCHAT_MODE=personal-node` | selfchat-server | `mailbox` | accept both; show `mailbox` in help and docs |
 | `unpair` (CLI) | selfchat-server | `forget` | add `forget`, keep `unpair` working |
 | `nodes` table, `PersonalNode`, `personal_nodes()` | selfchat/client | mailbox server | rename the type and functions; keep the table name |

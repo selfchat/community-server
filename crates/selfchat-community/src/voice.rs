@@ -1,6 +1,6 @@
 //! Voice channels: who's in each one, and passing voice on.
 //!
-//! The server forwards voice itself (selfchat/server#16): each app sends its
+//! The server forwards voice itself (selfchat/mailbox-server#16): each app sends its
 //! voice once, as [`AudioPacket`] datagrams on the connection it already
 //! has to the server, and the server sends each packet on to everyone else
 //! in the same voice channel as a [`VoiceAudio`], tagged with the speaker's
