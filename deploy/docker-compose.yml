@@ -1,4 +1,7 @@
-# selfchat community server. No ports, domain or web server needed.
+# selfchat community server. No domain or web server needed. It works
+# without opening any port; open UDP 7481 in your firewall (for example
+# `ufw allow 7481/udp`) and apps connect straight to it instead of through
+# a relay, which is quicker and better for voice channels.
 #
 #   docker compose up -d
 #   docker compose logs selfchat-community        (the first owner link)
@@ -17,7 +20,7 @@ services:
     restart: unless-stopped
     # The machine's own network, so apps on the same network find the
     # server by themselves and connect directly at once, instead of through
-    # a relay first. The server only connects out, so nothing is opened.
+    # a relay first. It listens on UDP 7481.
     network_mode: host
     environment:
       # More detail in the logs: RUST_LOG=debug in a .env file next to this one.

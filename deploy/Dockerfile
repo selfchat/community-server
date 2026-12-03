@@ -42,6 +42,8 @@ COPY --from=build /usr/local/bin/selfchat-community /usr/local/bin/selfchat-comm
 USER selfchat
 # The server's key (server.key) and, with SQLite, the database
 # (community.db). Back this folder up: every invite link depends on the key.
+# Apps connect straight to the server on this port when it's open.
+EXPOSE 7481/udp
 ENV SELFCHAT_DATA_DIR=/var/lib/selfchat-community
 VOLUME /var/lib/selfchat-community
 # Reached over iroh by its key: no ports to open.

@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use selfchat_community::db::{meta, Db};
-use selfchat_community::endpoint::{id_string, CommunityEndpoint, EndpointConfig};
+use selfchat_community::endpoint::{id_string, CommunityEndpoint, EndpointConfig, DEFAULT_PORT};
 use selfchat_community::files::Files;
 use selfchat_community::key;
 use selfchat_community::serve::Server;
@@ -62,18 +62,32 @@ enum Command {
     Status,
 }
 
-#[derive(clap::Args, Default)]
+#[derive(clap::Args)]
 struct RunArgs {
     /// Don't use public relays: only apps that can reach this machine
     /// directly can connect.
     #[arg(long, env = "SELFCHAT_NO_RELAYS")]
     no_relays: bool,
+
+    /// The UDP port to listen on. Open it so apps connect straight to this
+    /// server instead of through a relay. If it's taken, a free one is used.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+}
+
+impl Default for RunArgs {
+    fn default() -> Self {
+        Self {
+            no_relays: false,
+            port: DEFAULT_PORT,
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // iroh's own news only when something's wrong; RUST_LOG for more.
-    let quiet = "info,iroh=warn,iroh_mainline_address_lookup=warn,iroh_mdns_address_lookup=warn,n0_mainline=warn,swarm_discovery=warn,sqlx=warn";
+    let quiet = "info,iroh=warn,iroh_mainline_address_lookup=warn,iroh_mdns_address_lookup=warn,n0_mainline=off,swarm_discovery=warn,sqlx=warn";
     tracing_subscriber::fmt()
         // An empty RUST_LOG (Compose passes one through) means the default.
         .with_env_filter(
@@ -112,6 +126,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<()> {
     tracing::info!(database = %db.backend(), data_dir = %cli.data_dir.display(), "starting the community server");
     let cfg = EndpointConfig {
         relays: !args.no_relays,
+        port: args.port,
         ..Default::default()
     };
     let files = Files::new(cli.data_dir.join("files"))?;

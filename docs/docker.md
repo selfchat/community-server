@@ -2,7 +2,8 @@
 
 A community server is reached by its own key over iroh, like your devices
 and mailbox servers, so it needs no domain, certificate or open port. It
-works behind a home router.
+works behind a home router. Opening one UDP port (7481) lets apps connect
+straight to it instead of through a relay: see [Open the port](#open-the-port).
 
 Everything a community has is stored on its server. Channel messages aren't
 end-to-end encrypted: whoever runs the server can read them. Direct chats
@@ -112,8 +113,31 @@ SQLite server to PostgreSQL arrives later.
 
 `docker-compose.yml` uses the machine's own network, so apps on the same
 network find the server by themselves and connect directly at once,
-instead of through a relay first. The server only connects out, so nothing
-is opened.
+instead of through a relay first.
+
+## Open the port
+
+The server listens on UDP port 7481. Without it open,
+apps still connect, through a public relay, which is slower and limits
+voice channels. Open it and they connect straight to the server:
+
+```sh
+sudo ufw allow 7481/udp
+```
+
+Or open it in your host's firewall panel. Without host networking, publish
+it too: `ports: ["7481:7481/udp"]`. If another program already uses 7481,
+the server picks a free port and says so in the logs; apps then connect
+through a relay.
+
+## The Mainline DHT
+
+Where it can, the server publishes its address to the Mainline DHT, so
+apps can find it by its key alone, even after it moves to a new address.
+Many hosts block that traffic. The server checks once at start and, if it
+can't reach the DHT, leaves it out and says so in the logs. Nothing to set:
+its links carry its relay, and apps remember the addresses they last
+reached it at.
 
 ## Clean up
 

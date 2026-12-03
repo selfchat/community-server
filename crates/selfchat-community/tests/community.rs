@@ -57,6 +57,7 @@ async fn server_with(setup: impl FnOnce(Server) -> Server) -> TestServer {
         dht: false,
         mdns: false,
         localhost_only: true,
+        port: 0,
     };
     let endpoint = CommunityEndpoint::start(
         key::load_or_make(dir.path()).unwrap(),
