@@ -6,7 +6,8 @@ of only direct chats and groups. Anyone can run one, with Docker or
 without.
 
 - The app reaches it over iroh by the server's key: no domain,
-  certificate or open port.
+  certificate or open port. Open UDP 7481 and apps connect straight to it
+  instead of through a relay.
 - People sign in with their selfchat identity: no accounts or passwords.
 - Everything a community has is stored on its server, in SQLite or
   PostgreSQL. Channel messages aren't end-to-end encrypted: whoever runs

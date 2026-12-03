@@ -2,7 +2,8 @@
 
 A community server is reached by its own key over iroh, like your devices
 and mailbox servers, so it needs no domain, certificate or open port. It
-works behind a home router.
+works behind a home router. Opening one UDP port (7481) lets apps connect
+straight to it instead of through a relay: see [Open the port](#open-the-port).
 
 Everything a community has is stored on its server. Channel messages aren't
 end-to-end encrypted: whoever runs the server can read them. Direct chats
@@ -106,14 +107,35 @@ SQLite server to PostgreSQL arrives later.
 | `SELFCHAT_DATA_DIR` | `/var/lib/selfchat-community` | The key, files sent in channels and the SQLite database |
 | `SELFCHAT_DATABASE_URL` | none (SQLite) | `postgres://…` to use PostgreSQL |
 | `SELFCHAT_NO_RELAYS` | off | Don't use public relays: only apps that can reach this machine directly can connect |
+| `SELFCHAT_PORT` | `7481` | The UDP port the server listens on |
+| `SELFCHAT_NO_DHT` | off | Don't publish the server's address to the Mainline DHT, for hosts that block it |
 | `RUST_LOG` | `info` | More detail in the logs, e.g. `debug` |
 
 ## Why host networking
 
 `docker-compose.yml` uses the machine's own network, so apps on the same
 network find the server by themselves and connect directly at once,
-instead of through a relay first. The server only connects out, so nothing
-is opened.
+instead of through a relay first.
+
+## Open the port
+
+The server listens on UDP port 7481 (`SELFCHAT_PORT`). Without it open,
+apps still connect, through a public relay, which is slower and limits
+voice channels. Open it and they connect straight to the server:
+
+```sh
+sudo ufw allow 7481/udp
+```
+
+Or open it in your host's firewall panel. Without host networking, publish
+it too: `ports: ["7481:7481/udp"]`.
+
+## If the logs say the DHT can't be reached
+
+The server publishes its address to the Mainline DHT, so apps can find it
+by its key alone. Many hosts block that traffic. The server still works:
+its links carry its relay, and apps remember the addresses they last
+reached it at. Set `SELFCHAT_NO_DHT=true` to stop trying.
 
 ## Clean up
 
