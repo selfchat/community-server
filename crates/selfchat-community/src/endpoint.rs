@@ -10,7 +10,8 @@
 //! quicker, and better for voice channels. Links carry the relay, and the
 //! app remembers the addresses it reached the server at, so the DHT is only
 //! needed to find a server whose address changed while the app was away.
-//! Many hosts block the DHT's traffic; the server works without it.
+//! Many hosts block the DHT's traffic: the server checks at start and
+//! leaves it out there. If the port is taken it listens on a free one.
 //!
 //! It answers on [`ALPN`] ([`selfchat_proto::community`]); [`crate::serve`]
 //! serves each connection.
@@ -43,13 +44,15 @@ pub const DEFAULT_PORT: u16 = 7481;
 pub struct EndpointConfig {
     /// Use iroh's public relays when a direct path fails.
     pub relays: bool,
-    /// Publish the server's address to the Mainline DHT, so apps find it by key.
+    /// Publish the server's address to the Mainline DHT, so apps find it by
+    /// key (only where this machine can reach the DHT).
     pub dht: bool,
     /// Be found by apps on the same network.
     pub mdns: bool,
     /// Listen only on localhost (tests).
     pub localhost_only: bool,
-    /// The UDP port to listen on, for IPv4 and IPv6; 0 picks a free one.
+    /// The UDP port to listen on, for IPv4 and IPv6; 0 picks a free one, as
+    /// does a port another program is using.
     pub port: u16,
 }
 
@@ -81,43 +84,60 @@ impl CommunityEndpoint {
         server: Arc<Server>,
         cfg: EndpointConfig,
     ) -> anyhow::Result<Self> {
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(key)
-            .alpns(vec![ALPN.to_vec()])
-            .relay_mode(if cfg.relays {
-                iroh::endpoint::default_relay_mode()
-            } else {
-                RelayMode::Disabled
-            });
-        if cfg.localhost_only {
-            builder = builder.clear_ip_transports().bind_addr("127.0.0.1:0")?;
-        } else {
-            // IPv6 may be missing (Docker's default network has none): that's fine.
-            builder = builder
+        // The DHT only where this machine can reach it: many hosts block
+        // its traffic, and iroh would then complain every two seconds.
+        let dht = cfg.dht && dht_reachable().await;
+        if cfg.dht && !dht {
+            tracing::info!(
+                "this machine can't reach the Mainline DHT (its host may block that traffic), so the server isn't published there. That's fine: apps connect through the server's links and the addresses they last reached it at"
+            );
+        }
+        let builder = || {
+            let mut builder = Endpoint::builder(presets::Minimal)
+                .secret_key(key.clone())
+                .alpns(vec![ALPN.to_vec()])
+                .relay_mode(if cfg.relays {
+                    iroh::endpoint::default_relay_mode()
+                } else {
+                    RelayMode::Disabled
+                });
+            if dht {
+                builder = builder.address_lookup(DhtAddressLookup::builder());
+            }
+            if cfg.mdns {
+                builder =
+                    builder.address_lookup(MdnsAddressLookup::builder().service_name("selfchat"));
+            }
+            builder
+        };
+        let endpoint = if cfg.localhost_only {
+            builder()
                 .clear_ip_transports()
-                .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port)))?
-                .bind_addr_with_opts(
-                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, cfg.port)),
-                    BindOpts::default().set_is_required(false),
-                )?;
-        }
-        if cfg.dht {
-            builder = builder.address_lookup(DhtAddressLookup::builder());
-        }
-        if cfg.mdns {
-            builder = builder.address_lookup(MdnsAddressLookup::builder().service_name("selfchat"));
-        }
-        let endpoint = builder.bind().await.map_err(|e| {
-            anyhow::anyhow!("couldn't listen on UDP port {} ({e}); is another program using it? Set SELFCHAT_PORT to another port", cfg.port)
-        })?;
+                .bind_addr("127.0.0.1:0")?
+                .bind()
+                .await?
+        } else {
+            match bind_on(builder(), cfg.port).await {
+                Ok(endpoint) => endpoint,
+                // Port taken (another program, or a second server on this
+                // machine): any free port still works, through a relay
+                // where the firewall doesn't let it in.
+                Err(e) if cfg.port != 0 => {
+                    tracing::warn!(error = %e, port = cfg.port, "UDP port in use, listening on another one; apps may connect through a relay instead of directly");
+                    bind_on(builder(), 0).await?
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let id = id_string(&endpoint.id());
         let db = server.db.clone();
         db.set_meta(meta::SERVER_ID, &id).await?;
-        let port = endpoint.bound_sockets().first().map(|a| a.port()).unwrap_or(cfg.port);
+        let port = endpoint
+            .bound_sockets()
+            .first()
+            .map(|a| a.port())
+            .unwrap_or(cfg.port);
         tracing::info!(server_id = %id, udp_port = port, "community server reachable over iroh");
-        if cfg.dht {
-            tokio::spawn(warn_if_dht_unreachable());
-        }
 
         let mut tasks = vec![tokio::spawn(accept_loop(endpoint.clone(), server))];
         // Keep the current relay in meta, so owner links (and later invite
@@ -182,11 +202,9 @@ async fn accept_loop(endpoint: Endpoint, server: Arc<Server>) {
     }
 }
 
-/// Says once, in plain words, when this machine can't reach the Mainline
-/// DHT (many hosts block its traffic), instead of iroh's error every two
-/// seconds. The server still works: apps use the relay in its links and the
-/// addresses they last reached it at.
-async fn warn_if_dht_unreachable() {
+/// Whether this machine can reach the Mainline DHT: one ping to its
+/// bootstrap nodes, all at once, waiting a few seconds for any answer.
+async fn dht_reachable() -> bool {
     const BOOTSTRAP: [&str; 3] = [
         "dht.transmissionbt.com:6881",
         "dht.libtorrent.org:25401",
@@ -195,18 +213,29 @@ async fn warn_if_dht_unreachable() {
     // A DHT "ping" (KRPC, bencoded).
     const PING: &[u8] = b"d1:ad2:id20:selfchat-community-0e1:q4:ping1:t2:sc1:y1:qe";
     let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
-        return;
+        return false;
     };
+    let mut sent = false;
     for host in BOOTSTRAP {
-        if socket.send_to(PING, host).await.is_err() {
-            continue;
-        }
-        let mut buf = [0u8; 512];
-        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(4), socket.recv_from(&mut buf)).await {
-            return;
-        }
+        sent |= socket.send_to(PING, host).await.is_ok();
     }
-    tracing::warn!(
-        "this machine can't reach the Mainline DHT (its host may block that traffic).          The server still works: apps connect through the relay in its links and the          addresses they last reached it at. Set SELFCHAT_NO_DHT=true to stop trying"
-    );
+    let mut buf = [0u8; 512];
+    sent && matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Binds the endpoint on `port`, for IPv4 and, where there is one, IPv6
+/// (Docker's default network has none).
+async fn bind_on(builder: iroh::endpoint::Builder, port: u16) -> anyhow::Result<Endpoint> {
+    Ok(builder
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?
+        .bind_addr_with_opts(
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+            BindOpts::default().set_is_required(false),
+        )?
+        .bind()
+        .await?)
 }

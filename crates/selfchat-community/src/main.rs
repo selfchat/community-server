@@ -69,15 +69,10 @@ struct RunArgs {
     #[arg(long, env = "SELFCHAT_NO_RELAYS")]
     no_relays: bool,
 
-    /// The UDP port to listen on. Open it (and publish it, with Docker) so
-    /// apps connect straight to this server instead of through a relay.
-    #[arg(long, env = "SELFCHAT_PORT", default_value_t = DEFAULT_PORT)]
+    /// The UDP port to listen on. Open it so apps connect straight to this
+    /// server instead of through a relay. If it's taken, a free one is used.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
-
-    /// Don't publish this server's address to the Mainline DHT: for hosts
-    /// that block its traffic. Apps still connect with the server's links.
-    #[arg(long, env = "SELFCHAT_NO_DHT")]
-    no_dht: bool,
 }
 
 impl Default for RunArgs {
@@ -85,7 +80,6 @@ impl Default for RunArgs {
         Self {
             no_relays: false,
             port: DEFAULT_PORT,
-            no_dht: false,
         }
     }
 }
@@ -132,7 +126,6 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<()> {
     tracing::info!(database = %db.backend(), data_dir = %cli.data_dir.display(), "starting the community server");
     let cfg = EndpointConfig {
         relays: !args.no_relays,
-        dht: !args.no_dht,
         port: args.port,
         ..Default::default()
     };

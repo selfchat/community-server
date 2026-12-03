@@ -20,15 +20,11 @@ services:
     restart: unless-stopped
     # The machine's own network, so apps on the same network find the
     # server by themselves and connect directly at once, instead of through
-    # a relay first. It listens on UDP 7481 (SELFCHAT_PORT).
+    # a relay first. It listens on UDP 7481.
     network_mode: host
     environment:
       # More detail in the logs: RUST_LOG=debug in a .env file next to this one.
       RUST_LOG: ${RUST_LOG:-}
-      # Another UDP port, if 7481 is taken.
-      SELFCHAT_PORT: ${SELFCHAT_PORT:-7481}
-      # true on hosts that block the Mainline DHT (the logs say so).
-      SELFCHAT_NO_DHT: ${SELFCHAT_NO_DHT:-false}
     volumes:
       # The server's key and the SQLite database: back this up.
       - selfchat-community-data:/var/lib/selfchat-community
