@@ -3,7 +3,7 @@
 The server that runs communities: their channels, voice channels and
 categories, members and roles, for people who want a shared place instead
 of only direct chats and groups. Anyone can run one, with Docker or
-without.
+without. Like all of selfchat, it's free and open source.
 
 - The app reaches it over iroh by the server's key: no domain,
   certificate or open port. Open UDP 7481 and apps connect straight to it
@@ -39,13 +39,6 @@ tag there).
 
 To run one with Docker, see [docs/docker.md](docs/docker.md).
 
-The other parts of selfchat each have their own repository:
-[selfchat/client](https://github.com/selfchat/client) (the app),
-[selfchat/proto](https://github.com/selfchat/proto) (the protocol),
-[selfchat/mailbox-server](https://github.com/selfchat/mailbox-server) (the mailbox server
-and the push relay) and
-[selfchat/gif-relay](https://github.com/selfchat/gif-relay) (the GIF relay).
-
 ## Working on it
 
 ```sh
@@ -53,9 +46,8 @@ cargo test --workspace
 cargo run -p selfchat-community -- run --data-dir ./data
 ```
 
-`selfchat-proto` comes from selfchat/proto by tag. While it's private,
-cargo needs read access to it: with `CARGO_NET_GIT_FETCH_WITH_CLI=true`,
-cargo uses git and your usual GitHub sign-in.
+`selfchat-proto` comes from [selfchat/proto](https://github.com/selfchat/proto)
+by tag; cargo fetches it for you.
 
 To run the tests against PostgreSQL too, point `SELFCHAT_TEST_POSTGRES_URL`
 at a PostgreSQL server; the end-to-end tests make a database of their own
@@ -66,4 +58,27 @@ docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 p
 SELFCHAT_TEST_POSTGRES_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo test --workspace
 ```
 
-Licensed under the [AGPL-3.0-or-later](LICENSE).
+## Contributing
+
+Issues and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md):
+how we pick up work, branch, write and release. Found a security problem?
+Please don't open an issue: report it privately from the
+[Security tab](https://github.com/selfchat/community-server/security).
+
+## selfchat's repositories
+
+| Repository | What's in it |
+| --- | --- |
+| [client](https://github.com/selfchat/client) | The app, for Windows, macOS and Linux |
+| [proto](https://github.com/selfchat/proto) | The protocol, shared by the app and every server |
+| [mailbox-server](https://github.com/selfchat/mailbox-server) | The mailbox server, which holds your messages while you're offline, and the push relay |
+| [community-server](https://github.com/selfchat/community-server) | The community server (you are here) |
+| [gif-relay](https://github.com/selfchat/gif-relay) | The GIF relay |
+| [website](https://github.com/selfchat/website) | The landing page and guides |
+| [client-releases](https://github.com/selfchat/client-releases), [mailbox-server-releases](https://github.com/selfchat/mailbox-server-releases), [community-server-releases](https://github.com/selfchat/community-server-releases) | Downloads, built from the source by GitHub Actions |
+
+## Licence
+
+The community server is free software under the [GNU Affero General Public
+License v3.0 or later](LICENSE). If you run a changed version for other
+people to use, you have to publish your changes under the same licence.
