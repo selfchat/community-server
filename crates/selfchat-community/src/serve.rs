@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use selfchat_proto::community::{
     CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res, EventKind,
-    InvitePreview, LiveEvent, ServerInfo,
+    InvitePreview, LiveEvent, Permission, ServerInfo,
 };
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
 use tokio::sync::broadcast::error::RecvError;
@@ -18,7 +18,7 @@ use crate::endpoint::id_string;
 use crate::files::Files;
 use crate::hub::Hub;
 use crate::store::{now_ms, Fail, Outcome};
-use crate::voice::Voice;
+use crate::voice::{Joining, Voice};
 
 /// How long a request may take to arrive.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,6 +34,8 @@ const FEATURES: &[&str] = &[
     "pins",
     "mentions",
     "profiles",
+    "roles",
+    "reports",
 ];
 
 /// Everything connections share.
@@ -57,10 +59,10 @@ impl Server {
         }
     }
 
-    /// At most `max` people in one voice channel, instead of
-    /// [`selfchat_proto::community::limits::VOICE_CHANNEL`].
+    /// At most `max` people in any one voice channel (otherwise only a
+    /// channel's own limit counts).
     pub fn with_voice_limit(mut self, max: usize) -> Self {
-        self.voice = Voice::new(max);
+        self.voice = Voice::with_max(max);
         self
     }
 
@@ -177,6 +179,14 @@ async fn stream(
     write(&mut send, &response).await?;
     send.finish()?;
     Ok(())
+}
+
+/// The voice channel someone is in, or why there's nothing to do.
+fn voice_channel_of(server: &Server, community: &str, identity: &str) -> Outcome<String> {
+    server
+        .voice
+        .channel_of(community, identity)
+        .ok_or_else(|| Fail::Refused(Code::NotFound, "They aren't in a voice channel.".into()))
 }
 
 fn refusal(fail: Fail) -> Res {
@@ -431,6 +441,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             channel,
             name,
             topic,
+            voice_limit,
         } => {
             let (channel, event) = db
                 .update_channel(
@@ -438,6 +449,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                     signed_in(session)?,
                     name.as_deref(),
                     topic.as_deref(),
+                    voice_limit,
                 )
                 .await?;
             hub.publish(event);
@@ -538,7 +550,10 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         }
         Req::Typing { channel } => {
             let me = signed_in(session)?;
-            let (community, _) = db.channel_for(&channel, me).await?;
+            let (community, set) = db.channel_for(&channel, me).await?;
+            if !set.contains(&Permission::SendMessages) {
+                return Ok(Res::Ok);
+            }
             hub.publish(LiveEvent {
                 id: 0,
                 community,
@@ -602,11 +617,19 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Voice)?;
-            let community = db.voice_channel_for(&channel, me).await?;
-            let joined =
-                server
-                    .voice
-                    .join(&session.conn, &community, &channel, me, muted, sound_off)?;
+            let seat = db.voice_channel_for(&channel, me).await?;
+            let joined = server.voice.join(
+                &session.conn,
+                Joining {
+                    community: &seat.community,
+                    channel: &channel,
+                    identity: me,
+                    muted,
+                    sound_off,
+                    limit: seat.limit,
+                    when_full: seat.when_full,
+                },
+            )?;
             hub.publish_all(joined.events);
             Res::Voice {
                 channel,
@@ -628,11 +651,198 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             }
             Res::Ok
         }
+        Req::MuteInVoice {
+            community,
+            identity,
+            muted,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let channel = voice_channel_of(server, &community, &identity)?;
+            db.may_in_channel(
+                &channel,
+                me,
+                Permission::MuteOthers,
+                "You can't turn off microphones in this voice channel.",
+            )
+            .await?;
+            if let Some(changed) = server.voice.moderate(&community, &identity, muted, me)? {
+                hub.publish(changed);
+            }
+            Res::Ok
+        }
+        Req::MoveInVoice {
+            community,
+            identity,
+            channel,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let from = voice_channel_of(server, &community, &identity)?;
+            for place in [&from, &channel] {
+                db.may_in_channel(
+                    place,
+                    me,
+                    Permission::MoveOthers,
+                    "You can't move people between these voice channels.",
+                )
+                .await?;
+            }
+            // Only somewhere they could join themselves.
+            let to = db
+                .voice_channel_for(&channel, &identity)
+                .await
+                .map_err(|_| {
+                    Fail::Refused(Code::Invalid, "They can't join that voice channel.".into())
+                })?;
+            if to.community != community {
+                return Err(Fail::Refused(
+                    Code::NotFound,
+                    "There's no such channel.".into(),
+                ));
+            }
+            hub.publish_all(server.voice.move_to(&community, &identity, &channel, me)?);
+            Res::Ok
+        }
+        Req::DisconnectFromVoice {
+            community,
+            identity,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let channel = voice_channel_of(server, &community, &identity)?;
+            db.may_in_channel(
+                &channel,
+                me,
+                Permission::MoveOthers,
+                "You can't take people out of this voice channel.",
+            )
+            .await?;
+            hub.publish(server.voice.disconnect(&community, &identity, me)?);
+            Res::Ok
+        }
         Req::Unban {
             community,
             identity,
         } => {
             db.unban(&community, signed_in(session)?, &identity).await?;
+            Res::Ok
+        }
+        Req::CreateRole {
+            community,
+            name,
+            color,
+            permissions,
+        } => {
+            let (role, event) = db
+                .create_role(
+                    &community,
+                    signed_in(session)?,
+                    &name,
+                    color.as_deref(),
+                    &permissions,
+                )
+                .await?;
+            hub.publish(event);
+            Res::Role { role }
+        }
+        Req::UpdateRole {
+            community,
+            role,
+            name,
+            color,
+            listed,
+            permissions,
+        } => {
+            let (role, events) = db
+                .update_role(
+                    &community,
+                    &role,
+                    signed_in(session)?,
+                    name.as_deref(),
+                    color.as_deref(),
+                    listed,
+                    permissions.as_deref(),
+                    &|i| hub.is_online(i),
+                )
+                .await?;
+            hub.publish_all(events);
+            Res::Role { role }
+        }
+        Req::DeleteRole { community, role } => {
+            hub.publish_all(
+                db.delete_role(&community, &role, signed_in(session)?, &|i| {
+                    hub.is_online(i)
+                })
+                .await?,
+            );
+            Res::Ok
+        }
+        Req::SetRoleOrder { community, roles } => {
+            hub.publish(
+                db.set_role_order(&community, signed_in(session)?, &roles)
+                    .await?,
+            );
+            Res::Ok
+        }
+        Req::SetMemberRoles {
+            community,
+            identity,
+            roles,
+        } => {
+            hub.publish(
+                db.set_member_roles(&community, signed_in(session)?, &identity, &roles, &|i| {
+                    hub.is_online(i)
+                })
+                .await?,
+            );
+            Res::Ok
+        }
+        Req::SetOverride {
+            place,
+            who,
+            allow,
+            deny,
+        } => {
+            // Someone who can no longer see a channel leaves its voice.
+            server.publish(vec![
+                db.set_override(&place, signed_in(session)?, &who, &allow, &deny)
+                    .await?,
+            ]);
+            Res::Ok
+        }
+        Req::FollowCategory { channel, on } => {
+            server.publish(vec![
+                db.follow_category(&channel, signed_in(session)?, on)
+                    .await?,
+            ]);
+            Res::Ok
+        }
+        Req::Report {
+            community,
+            message,
+            identity,
+            reason,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Report)?;
+            hub.publish(
+                db.report(
+                    &community,
+                    me,
+                    message.as_deref(),
+                    identity.as_deref(),
+                    &reason,
+                )
+                .await?,
+            );
+            Res::Ok
+        }
+        Req::Reports { community } => Res::Reports {
+            reports: db.reports(&community, signed_in(session)?).await?,
+        },
+        Req::CloseReport { report } => {
+            hub.publish_all(db.close_report(&report, signed_in(session)?).await?);
             Res::Ok
         }
         // Handled in `stream`.
@@ -651,6 +861,10 @@ async fn snapshot(
         .snapshot(community, me, &|i| server.hub.is_online(i))
         .await?;
     state.voice = server.voice.members_of(community);
+    // Only who's in the voice channels they can see.
+    state
+        .voice
+        .retain(|v| state.channels.iter().any(|c| c.id == v.channel));
     Ok(state)
 }
 
@@ -706,6 +920,10 @@ async fn subscribe(
     )
     .await?;
 
+    // What they may see in each community, read again whenever a live
+    // event could change it. Catching up uses what they may see now.
+    let mut sights: HashMap<String, Sight> = HashMap::new();
+
     // Catching up. Remember what was sent, so live copies aren't sent twice;
     // events can commit out of order, so a higher number isn't proof.
     let mut sent = HashSet::new();
@@ -717,12 +935,19 @@ async fn subscribe(
             .events_after(last, &list, CATCH_UP_PAGE)
             .await
             .map_err(fail_to_anyhow)?;
-        for event in &page {
-            write(&mut send, event).await?;
+        let full = page.len();
+        for event in page {
             sent.insert(event.id);
             last = event.id;
+            if !sights.contains_key(&event.community) {
+                let sight = Sight::read(server, &event.community, &me).await?;
+                sights.insert(event.community.clone(), sight);
+            }
+            if let Some(shown) = sights[&event.community].shown(event) {
+                write(&mut send, &shown).await?;
+            }
         }
-        if page.len() < CATCH_UP_PAGE as usize {
+        if full < CATCH_UP_PAGE as usize {
             break;
         }
     }
@@ -750,15 +975,123 @@ async fn subscribe(
         if !communities.contains(&event.community) {
             continue;
         }
-        write(&mut send, &event).await?;
-        if let EventKind::MemberLeft { identity } = &event.event {
-            if mine(identity) {
-                communities.remove(&event.community);
+        let community = event.community.clone();
+        if !sights.contains_key(&community) || Sight::changed_by(&event.event, &me) {
+            let mut sight = Sight::read(server, &community, &me).await?;
+            if let Some(old) = sights.remove(&community) {
+                sight.was = old.channels;
             }
+            sights.insert(community.clone(), sight);
+        }
+        let left = matches!(&event.event, EventKind::MemberLeft { identity } if mine(identity));
+        if let Some(shown) = sights[&community].shown(event) {
+            write(&mut send, &shown).await?;
+        }
+        if left {
+            communities.remove(&community);
+            sights.remove(&community);
         }
     }
     send.finish()?;
     Ok(())
+}
+
+/// What one subscriber may see in a community.
+struct Sight {
+    /// The channels they can see.
+    channels: HashSet<String>,
+    /// The channels they could see before the last change, so people
+    /// leaving a channel's voice as it's deleted or hidden still show.
+    was: HashSet<String>,
+    /// They may change channels, so see every category.
+    manage: bool,
+    /// They may see reports.
+    reports: bool,
+}
+
+impl Sight {
+    async fn read(server: &Server, community: &str, me: &str) -> anyhow::Result<Self> {
+        let set = match server.db.community_permissions(community, me).await {
+            Ok(set) => set,
+            // Not in it (yet, or any more): nothing.
+            Err(Fail::Refused(..)) => Default::default(),
+            Err(e) => return Err(fail_to_anyhow(e)),
+        };
+        Ok(Self {
+            channels: server
+                .db
+                .visible_channels(community, me)
+                .await
+                .map_err(fail_to_anyhow)?,
+            was: HashSet::new(),
+            manage: set.contains(&Permission::ManageChannels),
+            reports: set.contains(&Permission::ManageMessages),
+        })
+    }
+
+    /// Whether this event can change what someone sees.
+    fn changed_by(event: &EventKind, me: &str) -> bool {
+        match event {
+            EventKind::RolesChanged { .. }
+            | EventKind::ChannelCreated { .. }
+            | EventKind::ChannelUpdated { .. }
+            | EventKind::CategoryUpdated { .. }
+            | EventKind::CategoryDeleted { .. }
+            | EventKind::LayoutChanged { .. } => true,
+            EventKind::MemberJoined { member } | EventKind::MemberUpdated { member } => {
+                member.identity == me
+            }
+            _ => false,
+        }
+    }
+
+    fn sees(&self, channel: &str) -> bool {
+        self.channels.contains(channel)
+    }
+
+    /// The event as this subscriber may have it, if at all. A channel they
+    /// can no longer see is deleted, as far as they know.
+    fn shown(&self, mut event: LiveEvent) -> Option<LiveEvent> {
+        let channel = match &event.event {
+            EventKind::MessageNew { message }
+            | EventKind::MessageEdited { message }
+            | EventKind::MessagePinned { message } => Some(message.channel.as_str()),
+            EventKind::MessageDeleted { channel, .. }
+            | EventKind::Reaction { channel, .. }
+            | EventKind::Typing { channel, .. } => Some(channel.as_str()),
+            EventKind::VoiceLeft { channel, .. } if self.was.contains(channel) => None,
+            EventKind::VoiceLeft { channel, .. } => Some(channel.as_str()),
+            EventKind::VoiceJoined { member, .. } | EventKind::VoiceUpdated { member, .. } => {
+                Some(member.channel.as_str())
+            }
+            EventKind::ChannelCreated { channel } => Some(channel.id.as_str()),
+            EventKind::ReportFiled { .. } | EventKind::ReportClosed { .. } => {
+                return self.reports.then_some(event);
+            }
+            _ => None,
+        };
+        if channel.is_some_and(|c| !self.sees(c)) {
+            return None;
+        }
+        match &mut event.event {
+            EventKind::ChannelUpdated { channel } if !self.sees(&channel.id) => {
+                event.event = EventKind::ChannelDeleted {
+                    channel: channel.id.clone(),
+                };
+            }
+            EventKind::LayoutChanged { layout } => {
+                layout.loose.retain(|c| self.channels.contains(c));
+                for category in &mut layout.categories {
+                    category.channels.retain(|c| self.channels.contains(c));
+                }
+                if !self.manage {
+                    layout.categories.retain(|c| !c.channels.is_empty());
+                }
+            }
+            _ => {}
+        }
+        Some(event)
+    }
 }
 
 fn fail_to_anyhow(fail: Fail) -> anyhow::Error {
@@ -782,6 +1115,8 @@ enum Action {
     Voice,
     /// Setting your name.
     Profile,
+    /// Reporting messages and people.
+    Report,
 }
 
 impl Action {
@@ -793,6 +1128,7 @@ impl Action {
             Action::Message => 120,
             Action::Voice => 60,
             Action::Profile => 20,
+            Action::Report => 10,
         }
     }
 }
