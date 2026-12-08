@@ -33,6 +33,7 @@ const FEATURES: &[&str] = &[
     "files",
     "pins",
     "mentions",
+    "profiles",
 ];
 
 /// Everything connections share.
@@ -375,6 +376,12 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             Res::Community {
                 community: snapshot(server, &community, me).await?,
             }
+        }
+        Req::SetProfile { name, name_color } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Profile)?;
+            hub.publish_all(db.set_profile(me, &name, name_color.as_deref()).await?);
+            Res::Ok
         }
         Req::Leave { community } => {
             server.publish(vec![db.leave(&community, signed_in(session)?).await?]);
@@ -773,6 +780,8 @@ enum Action {
     Message,
     /// Joining voice channels.
     Voice,
+    /// Setting your name.
+    Profile,
 }
 
 impl Action {
@@ -783,6 +792,7 @@ impl Action {
             Action::Invite => 30,
             Action::Message => 120,
             Action::Voice => 60,
+            Action::Profile => 20,
         }
     }
 }

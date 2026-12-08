@@ -260,6 +260,63 @@ async fn files_in(conn: &mut AnyConnection, message: &str) -> Outcome<Vec<Commun
 type InviteState = (String, i64, Option<i64>, Option<i64>, i64);
 /// An invite's code, maker, uses, use limit and expiry.
 type InviteRow = (String, String, i64, Option<i64>, Option<i64>);
+/// identity, role, joined_at, and their profile's name and colour if set.
+type MemberRow = (String, String, i64, Option<String>, Option<String>);
+
+fn member_from((identity, role, joined_at, name, name_color): MemberRow, online: bool) -> Member {
+    Member {
+        identity,
+        role: role_from(&role),
+        joined_at,
+        online,
+        name: name.unwrap_or_default(),
+        name_color: name_color.filter(|c| !c.is_empty()),
+    }
+}
+
+/// Someone's name and name colour, as they set them.
+async fn profile_in(conn: &mut AnyConnection, identity: &str) -> Outcome<(String, Option<String>)> {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT name, name_color FROM profiles WHERE identity = $1")
+            .bind(identity)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(row
+        .map(|(name, color)| (name, color.filter(|c| !c.is_empty())))
+        .unwrap_or_default())
+}
+
+const EXPIRED: &str = "This invite has expired. Ask for a new one.";
+
+/// Why an invite no longer works, in words for whoever opened it.
+fn invite_problem(
+    uses: i64,
+    max_uses: Option<i64>,
+    expires_at: Option<i64>,
+    revoked: i64,
+) -> Option<&'static str> {
+    if revoked != 0 {
+        Some("This invite was turned off. Ask for a new one.")
+    } else if max_uses.is_some_and(|m| uses >= m) {
+        Some("This invite has been used as many times as it allows. Ask for a new one.")
+    } else if expires_at.is_some_and(|e| e <= now()) {
+        Some(EXPIRED)
+    } else {
+        None
+    }
+}
+
+/// A member's name: trimmed, one line, at most [`limits::MEMBER_NAME`].
+fn clean_member_name(name: &str) -> Outcome<String> {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.chars().count() > limits::MEMBER_NAME || name.chars().any(char::is_control) {
+        return refuse(
+            Code::Invalid,
+            "Names can be up to 64 characters, on one line.",
+        );
+    }
+    Ok(name)
+}
 
 type ChannelRow = (String, String, String, String, String, Option<String>, i64);
 const CHANNEL_COLUMNS: &str = "id, community, name, kind, topic, category, position";
@@ -525,18 +582,18 @@ impl Db {
                 name,
             })
             .collect();
-        let members: Vec<(String, String, i64)> =
-            sqlx::query_as("SELECT identity, role, joined_at FROM members WHERE community = $1 ORDER BY joined_at, identity")
-                .bind(community)
-                .fetch_all(self.pool())
-                .await?;
+        let members: Vec<MemberRow> = sqlx::query_as(
+            "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m \
+             LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 ORDER BY m.joined_at, m.identity",
+        )
+        .bind(community)
+        .fetch_all(self.pool())
+        .await?;
         let members = members
             .into_iter()
-            .map(|(identity, role, joined_at)| Member {
-                online: online(&identity),
-                identity,
-                role: role_from(&role),
-                joined_at,
+            .map(|row| {
+                let online = online(&row.0);
+                member_from(row, online)
             })
             .collect();
         Ok(CommunityState {
@@ -601,11 +658,8 @@ impl Db {
         let Some((community, uses, max_uses, expires_at, revoked)) = row else {
             return refuse(Code::NotFound, "This invite doesn't exist.");
         };
-        if revoked != 0
-            || max_uses.is_some_and(|m| uses >= m)
-            || expires_at.is_some_and(|e| e <= now())
-        {
-            return refuse(Code::Expired, "This invite has expired. Ask for a new one.");
+        if let Some(problem) = invite_problem(uses, max_uses, expires_at, revoked) {
+            return refuse(Code::Expired, problem);
         }
         Ok(community)
     }
@@ -760,7 +814,18 @@ impl Db {
         .execute(&mut *conn)
         .await?;
         if used.rows_affected() != 1 {
-            return refuse(Code::Expired, "This invite has expired. Ask for a new one.");
+            let state: Option<InviteState> = sqlx::query_as(
+                "SELECT community, uses, max_uses, expires_at, revoked FROM invites WHERE code = $1",
+            )
+            .bind(code)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let problem = state
+                .and_then(|(_, uses, max_uses, expires_at, revoked)| {
+                    invite_problem(uses, max_uses, expires_at, revoked)
+                })
+                .unwrap_or(EXPIRED);
+            return refuse(Code::Expired, problem);
         }
         let joined_at = now();
         sqlx::query("INSERT INTO members (community, identity, role, joined_at) VALUES ($1, $2, 'member', $3)")
@@ -769,11 +834,14 @@ impl Db {
             .bind(joined_at)
             .execute(&mut *conn)
             .await?;
+        let (name, name_color) = profile_in(conn, identity).await?;
         let member = Member {
             identity: identity.into(),
             role: Role::Member,
             joined_at,
             online: true,
+            name,
+            name_color,
         };
         let event = record(conn, &community, EventKind::MemberJoined { member }).await?;
         tx.commit().await?;
@@ -1797,6 +1865,67 @@ impl Db {
 
     // Events ------------------------------------------------------------------
 
+    // Profiles ---------------------------------------------------------------
+
+    /// Sets the name and name colour someone shows with in every community
+    /// on this server, and tells each of them. Nothing changes, and no
+    /// event is sent, when they're the same as before.
+    pub async fn set_profile(
+        &self,
+        identity: &str,
+        name: &str,
+        name_color: Option<&str>,
+    ) -> Outcome<Vec<LiveEvent>> {
+        let name = clean_member_name(name)?;
+        let name_color = name_color.map(str::trim).filter(|c| !c.is_empty());
+        if name_color.is_some_and(|c| !selfchat_proto::dm::name_color(c)) {
+            return refuse(Code::Invalid, "That isn't a name colour.");
+        }
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        let mut communities: Vec<(String,)> =
+            sqlx::query_as("SELECT community FROM members WHERE identity = $1")
+                .bind(identity)
+                .fetch_all(&mut *conn)
+                .await?;
+        // Locked in one order, so two of these at once can't wait on each other.
+        communities.sort();
+        for (community,) in &communities {
+            lock_community(conn, community).await?;
+        }
+        if profile_in(conn, identity).await? == (name.clone(), name_color.map(String::from)) {
+            return Ok(vec![]);
+        }
+        sqlx::query(
+            "INSERT INTO profiles (identity, name, name_color, updated_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (identity) DO UPDATE SET name = excluded.name, name_color = excluded.name_color, updated_at = excluded.updated_at",
+        )
+        .bind(identity)
+        .bind(&name)
+        .bind(name_color)
+        .bind(now())
+        .execute(&mut *conn)
+        .await?;
+        let mut events = Vec::with_capacity(communities.len());
+        for (community,) in &communities {
+            let row: Option<MemberRow> = sqlx::query_as(
+                "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m \
+                 LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 AND m.identity = $2",
+            )
+            .bind(community)
+            .bind(identity)
+            .fetch_optional(&mut *conn)
+            .await?;
+            // Online: they're the one asking.
+            if let Some(row) = row {
+                let member = member_from(row, true);
+                events.push(record(conn, community, EventKind::MemberUpdated { member }).await?);
+            }
+        }
+        tx.commit().await?;
+        Ok(events)
+    }
+
     /// The newest event number, 0 when there are none.
     pub async fn latest_event(&self) -> Outcome<u64> {
         let (id,): (Option<i64>,) = sqlx::query_as("SELECT MAX(id) FROM events")
@@ -2307,5 +2436,144 @@ mod races {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+}
+
+#[cfg(test)]
+mod profiles {
+    use std::time::Duration;
+
+    use selfchat_proto::identity::DeviceKey;
+
+    use super::*;
+
+    const OWNER: &str = "owner";
+
+    async fn setup() -> (tempfile::TempDir, Db, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(None, dir.path()).await.unwrap();
+        let token = db.new_owner_token(Duration::from_secs(60)).await.unwrap();
+        let key = DeviceKey::generate().public().encode();
+        let summary = db
+            .create_community(&token, &key, "Book club", OWNER)
+            .await
+            .unwrap();
+        (dir, db, summary.id)
+    }
+
+    async fn member(db: &Db, community: &str, identity: &str) -> Member {
+        db.snapshot(community, OWNER, &|_| false)
+            .await
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|m| m.identity == identity)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_member_sets_and_changes_their_name_and_others_see_it() {
+        let (_dir, db, community) = setup().await;
+        let code = db
+            .create_invite(&community, OWNER, None, None)
+            .await
+            .unwrap()
+            .code;
+        db.join(&code, "bob").await.unwrap();
+        assert_eq!(
+            member(&db, &community, "bob").await.name,
+            "",
+            "not invented before it's set"
+        );
+
+        let events = db
+            .set_profile("bob", "  Bob   Smith ", Some("#7cb8ff"))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0].event, EventKind::MemberUpdated { member } if member.name == "Bob Smith")
+        );
+        let bob = member(&db, &community, "bob").await;
+        assert_eq!(
+            (bob.name.as_str(), bob.name_color.as_deref()),
+            ("Bob Smith", Some("#7cb8ff"))
+        );
+
+        // The same again changes nothing.
+        assert!(db
+            .set_profile("bob", "Bob Smith", Some("#7cb8ff"))
+            .await
+            .unwrap()
+            .is_empty());
+
+        db.set_profile("bob", "Robert", None).await.unwrap();
+        let bob = member(&db, &community, "bob").await;
+        assert_eq!((bob.name.as_str(), bob.name_color), ("Robert", None));
+        // Only Bob's own entry changed.
+        assert_eq!(member(&db, &community, OWNER).await.name, "");
+    }
+
+    #[tokio::test]
+    async fn a_name_set_before_joining_comes_with_the_join() {
+        let (_dir, db, community) = setup().await;
+        db.set_profile("carol", "Carol", None).await.unwrap();
+        let code = db
+            .create_invite(&community, OWNER, None, None)
+            .await
+            .unwrap()
+            .code;
+        let (_, event) = db.join(&code, "carol").await.unwrap();
+        assert!(
+            matches!(event.unwrap().event, EventKind::MemberJoined { member } if member.name == "Carol")
+        );
+    }
+
+    #[tokio::test]
+    async fn names_too_long_or_on_several_lines_and_bad_colours_are_refused() {
+        let (_dir, db, _) = setup().await;
+        let long = "a".repeat(limits::MEMBER_NAME + 1);
+        assert!(matches!(
+            db.set_profile("bob", &long, None).await,
+            Err(Fail::Refused(Code::Invalid, _))
+        ));
+        assert!(matches!(
+            db.set_profile("bob", "Bob\u{7}", None).await,
+            Err(Fail::Refused(Code::Invalid, _))
+        ));
+        assert!(matches!(
+            db.set_profile("bob", "Bob", Some("red")).await,
+            Err(Fail::Refused(Code::Invalid, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_invite_that_stopped_working_says_why() {
+        let (_dir, db, community) = setup().await;
+        let once = db
+            .create_invite(&community, OWNER, Some(1), None)
+            .await
+            .unwrap()
+            .code;
+        db.join(&once, "bob").await.unwrap();
+        let Err(Fail::Refused(Code::Expired, used_up)) = db.join(&once, "carol").await else {
+            panic!()
+        };
+        assert!(used_up.contains("used as many times"));
+        let Err(Fail::Refused(Code::Expired, preview)) = db.preview_invite(&once).await else {
+            panic!()
+        };
+        assert_eq!(preview, used_up);
+
+        let revoked = db
+            .create_invite(&community, OWNER, None, None)
+            .await
+            .unwrap()
+            .code;
+        db.revoke_invite(&community, &revoked, OWNER).await.unwrap();
+        let Err(Fail::Refused(Code::Expired, off)) = db.join(&revoked, "carol").await else {
+            panic!()
+        };
+        assert!(off.contains("turned off"));
     }
 }
