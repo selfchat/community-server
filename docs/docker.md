@@ -139,6 +139,13 @@ can't reach the DHT, leaves it out and says so in the logs. Nothing to set:
 its links carry its relay, and apps remember the addresses they last
 reached it at.
 
+To leave the DHT out on purpose, start the server with `--no-dht`. In
+`docker-compose.yml`, add this to the `selfchat-community` service:
+
+```yaml
+    command: ["run", "--no-dht"]
+```
+
 ## Clean up
 
 ```sh

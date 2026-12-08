@@ -73,6 +73,13 @@ struct RunArgs {
     /// server instead of through a relay. If it's taken, a free one is used.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
+
+    /// Don't publish this server's address to the Mainline DHT. Apps still
+    /// connect through its links (its key and relay) and the addresses
+    /// they last reached it at. Without this, the DHT is used where this
+    /// machine can reach it.
+    #[arg(long)]
+    no_dht: bool,
 }
 
 impl Default for RunArgs {
@@ -80,6 +87,7 @@ impl Default for RunArgs {
         Self {
             no_relays: false,
             port: DEFAULT_PORT,
+            no_dht: false,
         }
     }
 }
@@ -127,6 +135,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<()> {
     let cfg = EndpointConfig {
         relays: !args.no_relays,
         port: args.port,
+        dht: !args.no_dht,
         ..Default::default()
     };
     let files = Files::new(cli.data_dir.join("files"))?;
