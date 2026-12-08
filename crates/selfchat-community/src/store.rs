@@ -38,6 +38,15 @@ impl<E: Into<anyhow::Error>> From<E> for Fail {
 
 pub type Outcome<T> = Result<T, Fail>;
 
+/// A voice channel someone may join: see [`Db::voice_channel_for`].
+pub struct VoiceSeat {
+    pub community: String,
+    /// The most people at once, if the channel has a limit.
+    pub limit: Option<usize>,
+    /// They may join even when it's full.
+    pub when_full: bool,
+}
+
 fn refuse<T>(code: Code, message: &str) -> Outcome<T> {
     Err(Fail::Refused(code, message.into()))
 }
@@ -346,9 +355,10 @@ type ChannelRow = (
     i64,
     i64,
     String,
+    Option<i64>,
 );
 const CHANNEL_COLUMNS: &str =
-    "id, community, name, kind, topic, category, position, follows_category, overrides";
+    "id, community, name, kind, topic, category, position, follows_category, overrides, voice_limit";
 
 fn channel_from(row: &ChannelRow) -> Channel {
     Channel {
@@ -360,6 +370,7 @@ fn channel_from(row: &ChannelRow) -> Channel {
         category: row.5.clone(),
         follows_category: row.7 != 0,
         overrides: access::overrides_from(&row.8),
+        voice_limit: row.9.filter(|n| *n > 0).map(|n| n as u32),
     }
 }
 
@@ -1102,23 +1113,43 @@ impl Db {
         Ok((community, set))
     }
 
-    /// A voice channel's community, for someone who may join it.
-    pub async fn voice_channel_for(&self, channel: &str, identity: &str) -> Outcome<String> {
+    /// A voice channel, for someone who may join it: its community, its
+    /// limit, and whether they may join it when it's full (they may move
+    /// others).
+    pub async fn voice_channel_for(&self, channel: &str, identity: &str) -> Outcome<VoiceSeat> {
         let (community, set) = self.channel_for(channel, identity).await?;
         need(
             &set,
             Permission::JoinVoice,
             "You can't join this voice channel.",
         )?;
-        let row: Option<(String,)> = sqlx::query_as("SELECT kind FROM channels WHERE id = $1")
-            .bind(channel)
-            .fetch_optional(self.pool())
-            .await?;
+        let row: Option<(String, Option<i64>)> =
+            sqlx::query_as("SELECT kind, voice_limit FROM channels WHERE id = $1")
+                .bind(channel)
+                .fetch_optional(self.pool())
+                .await?;
         match row {
-            Some((kind,)) if kind_from(&kind) == ChannelKind::Voice => Ok(community),
+            Some((kind, limit)) if kind_from(&kind) == ChannelKind::Voice => Ok(VoiceSeat {
+                community,
+                limit: limit.filter(|n| *n > 0).map(|n| n as usize),
+                when_full: set.contains(&Permission::MoveOthers),
+            }),
             Some(_) => refuse(Code::Invalid, "That's a text channel, not a voice channel."),
             None => refuse(Code::NotFound, "There's no such channel."),
         }
+    }
+
+    /// The community of a channel where `identity` may do `permission`.
+    pub async fn may_in_channel(
+        &self,
+        channel: &str,
+        identity: &str,
+        permission: Permission,
+        message: &str,
+    ) -> Outcome<String> {
+        let (community, set) = self.channel_for(channel, identity).await?;
+        need(&set, permission, message)?;
+        Ok(community)
     }
 
     pub async fn create_channel(
@@ -1176,6 +1207,7 @@ impl Db {
             category: category.map(String::from),
             follows_category: true,
             overrides: vec![],
+            voice_limit: None,
         };
         sqlx::query("INSERT INTO channels (id, community, name, kind, topic, category, position) VALUES ($1, $2, $3, $4, '', $5, $6)")
             .bind(&channel.id)
@@ -1206,10 +1238,20 @@ impl Db {
         by: &str,
         name: Option<&str>,
         topic: Option<&str>,
+        voice_limit: Option<u32>,
     ) -> Outcome<(Channel, LiveEvent)> {
         let community = self.channel_community(channel).await?;
         let name = name.map(|n| clean_name(n, "channel")).transpose()?;
         let topic = topic.map(clean_topic).transpose()?;
+        if voice_limit.is_some_and(|n| n > selfchat_proto::community::limits::VOICE_LIMIT) {
+            return refuse(
+                Code::Invalid,
+                &format!(
+                    "A voice channel's limit can be up to {} people.",
+                    selfchat_proto::community::limits::VOICE_LIMIT
+                ),
+            );
+        }
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
@@ -1224,6 +1266,13 @@ impl Db {
         if let Some(topic) = &topic {
             sqlx::query("UPDATE channels SET topic = $1 WHERE id = $2")
                 .bind(topic)
+                .bind(channel)
+                .execute(&mut *conn)
+                .await?;
+        }
+        if let Some(limit) = voice_limit {
+            sqlx::query("UPDATE channels SET voice_limit = $1 WHERE id = $2")
+                .bind((limit > 0).then_some(limit as i64))
                 .bind(channel)
                 .execute(&mut *conn)
                 .await?;

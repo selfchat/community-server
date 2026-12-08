@@ -1066,13 +1066,13 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     let (a, members) = alice.join_voice(&lounge).await;
     assert_eq!((members.len(), a.identity.clone()), (1, alice.id()));
     assert!(
-        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.identity == alice.id())
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member, .. } if member.identity == alice.id())
     );
     let (b, members) = bob.join_voice(&lounge).await;
     assert_eq!(members.len(), 2);
     assert_ne!(a.id, b.id);
     assert!(
-        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.identity == bob.id())
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member, .. } if member.identity == bob.id())
     );
     dave.refused(
         Req::JoinVoice {
@@ -1118,7 +1118,7 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     })
     .await;
     assert!(
-        matches!(next_voice(&mut watch).await, EventKind::VoiceUpdated { member } if member.sound_off && member.identity == bob.id())
+        matches!(next_voice(&mut watch).await, EventKind::VoiceUpdated { member, .. } if member.sound_off && member.identity == bob.id())
     );
     alice.speak(3);
     bob.hears_nothing().await;
@@ -1155,7 +1155,7 @@ async fn voice_channels_pass_voice_on_to_the_others() {
         matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, .. } if identity == bob.id())
     );
     assert!(
-        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member } if member.id == b2.id)
+        matches!(next_voice(&mut watch).await, EventKind::VoiceJoined { member, .. } if member.id == b2.id)
     );
     alice.speak(5);
     assert_eq!(bob2.hears().await, (a.id, 5));
@@ -1185,7 +1185,9 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     let mut gone = vec![];
     for _ in 0..2 {
         match next_voice(&mut watch).await {
-            EventKind::VoiceLeft { identity, channel } => {
+            EventKind::VoiceLeft {
+                identity, channel, ..
+            } => {
                 assert_eq!(channel, lounge);
                 gone.push(identity);
             }
@@ -1215,8 +1217,146 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     let dave_id = dave.id();
     dave.close().await;
     assert!(
-        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, channel } if identity == dave_id && channel == den)
+        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, channel, .. } if identity == dave_id && channel == den)
     );
+}
+
+#[tokio::test]
+async fn moderators_mute_move_and_disconnect_and_channels_can_have_limits() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let code = invite_code(&alice, &id, None).await;
+    let (bob, carol) = (App::new(&server).await, App::new(&server).await);
+    for app in [&bob, &carol] {
+        join(app, &code).await;
+    }
+    let voice_channel = |name: &'static str| {
+        let alice = &alice;
+        let id = id.clone();
+        async move {
+            match alice
+                .ok(Req::CreateChannel {
+                    community: id,
+                    name: name.into(),
+                    kind: ChannelKind::Voice,
+                    category: None,
+                })
+                .await
+            {
+                Res::Channel { channel } => channel.id,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let lounge = voice_channel("Lounge").await;
+    let den = voice_channel("Den").await;
+    let mut watch = carol.subscribe(0).await;
+
+    // The lounge takes one person; the owner may still join it full.
+    match alice
+        .ok(Req::UpdateChannel {
+            channel: lounge.clone(),
+            name: None,
+            topic: None,
+            voice_limit: Some(1),
+        })
+        .await
+    {
+        Res::Channel { channel } => assert_eq!(channel.voice_limit, Some(1)),
+        other => panic!("{other:?}"),
+    }
+    alice
+        .refused(
+            Req::UpdateChannel {
+                channel: lounge.clone(),
+                name: None,
+                topic: None,
+                voice_limit: Some(1000),
+            },
+            Code::Invalid,
+        )
+        .await;
+    let (b, _) = bob.join_voice(&lounge).await;
+    next_voice(&mut watch).await;
+    carol
+        .refused(
+            Req::JoinVoice {
+                channel: lounge.clone(),
+                muted: false,
+                sound_off: false,
+            },
+            Code::Full,
+        )
+        .await;
+    alice.join_voice(&lounge).await;
+    next_voice(&mut watch).await;
+
+    // Carol can't moderate; Alice turns Bob's microphone off.
+    carol
+        .refused(
+            Req::MuteInVoice {
+                community: id.clone(),
+                identity: bob.id(),
+                muted: true,
+            },
+            Code::NotAllowed,
+        )
+        .await;
+    alice
+        .ok(Req::MuteInVoice {
+            community: id.clone(),
+            identity: bob.id(),
+            muted: true,
+        })
+        .await;
+    assert!(matches!(
+        next_voice(&mut watch).await,
+        EventKind::VoiceUpdated { member, by: Some(by) } if member.muted_by_moderator && by == alice.id()
+    ));
+    bob.speak(1);
+    alice.hears_nothing().await;
+
+    // Moved to the den: the same seat, so the same number.
+    alice
+        .ok(Req::MoveInVoice {
+            community: id.clone(),
+            identity: bob.id(),
+            channel: den.clone(),
+        })
+        .await;
+    assert!(matches!(
+        next_voice(&mut watch).await,
+        EventKind::VoiceLeft { channel, by: Some(_), .. } if channel == lounge
+    ));
+    assert!(matches!(
+        next_voice(&mut watch).await,
+        EventKind::VoiceJoined { member, by: Some(_) } if member.channel == den && member.id == b.id
+    ));
+
+    // Taken out of voice; the microphone stays off when they come back.
+    alice
+        .ok(Req::DisconnectFromVoice {
+            community: id.clone(),
+            identity: bob.id(),
+        })
+        .await;
+    assert!(matches!(
+        next_voice(&mut watch).await,
+        EventKind::VoiceLeft { identity, by: Some(_), .. } if identity == bob.id()
+    ));
+    let (back, _) = bob.join_voice(&den).await;
+    assert!(back.muted_by_moderator);
+    alice
+        .refused(
+            Req::DisconnectFromVoice {
+                community: id.clone(),
+                identity: carol.id(),
+            },
+            Code::NotFound,
+        )
+        .await;
 }
 
 // Roles and reports ----------------------------------------------------------------

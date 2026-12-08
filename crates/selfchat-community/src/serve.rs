@@ -18,7 +18,7 @@ use crate::endpoint::id_string;
 use crate::files::Files;
 use crate::hub::Hub;
 use crate::store::{now_ms, Fail, Outcome};
-use crate::voice::Voice;
+use crate::voice::{Joining, Voice};
 
 /// How long a request may take to arrive.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,10 +59,10 @@ impl Server {
         }
     }
 
-    /// At most `max` people in one voice channel, instead of
-    /// [`selfchat_proto::community::limits::VOICE_CHANNEL`].
+    /// At most `max` people in any one voice channel (otherwise only a
+    /// channel's own limit counts).
     pub fn with_voice_limit(mut self, max: usize) -> Self {
-        self.voice = Voice::new(max);
+        self.voice = Voice::with_max(max);
         self
     }
 
@@ -179,6 +179,14 @@ async fn stream(
     write(&mut send, &response).await?;
     send.finish()?;
     Ok(())
+}
+
+/// The voice channel someone is in, or why there's nothing to do.
+fn voice_channel_of(server: &Server, community: &str, identity: &str) -> Outcome<String> {
+    server
+        .voice
+        .channel_of(community, identity)
+        .ok_or_else(|| Fail::Refused(Code::NotFound, "They aren't in a voice channel.".into()))
 }
 
 fn refusal(fail: Fail) -> Res {
@@ -433,6 +441,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             channel,
             name,
             topic,
+            voice_limit,
         } => {
             let (channel, event) = db
                 .update_channel(
@@ -440,6 +449,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                     signed_in(session)?,
                     name.as_deref(),
                     topic.as_deref(),
+                    voice_limit,
                 )
                 .await?;
             hub.publish(event);
@@ -607,11 +617,19 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Voice)?;
-            let community = db.voice_channel_for(&channel, me).await?;
-            let joined =
-                server
-                    .voice
-                    .join(&session.conn, &community, &channel, me, muted, sound_off)?;
+            let seat = db.voice_channel_for(&channel, me).await?;
+            let joined = server.voice.join(
+                &session.conn,
+                Joining {
+                    community: &seat.community,
+                    channel: &channel,
+                    identity: me,
+                    muted,
+                    sound_off,
+                    limit: seat.limit,
+                    when_full: seat.when_full,
+                },
+            )?;
             hub.publish_all(joined.events);
             Res::Voice {
                 channel,
@@ -631,6 +649,76 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             if let Some(changed) = server.voice.update(&session.conn, muted, sound_off) {
                 hub.publish(changed);
             }
+            Res::Ok
+        }
+        Req::MuteInVoice {
+            community,
+            identity,
+            muted,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let channel = voice_channel_of(server, &community, &identity)?;
+            db.may_in_channel(
+                &channel,
+                me,
+                Permission::MuteOthers,
+                "You can't turn off microphones in this voice channel.",
+            )
+            .await?;
+            if let Some(changed) = server.voice.moderate(&community, &identity, muted, me)? {
+                hub.publish(changed);
+            }
+            Res::Ok
+        }
+        Req::MoveInVoice {
+            community,
+            identity,
+            channel,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let from = voice_channel_of(server, &community, &identity)?;
+            for place in [&from, &channel] {
+                db.may_in_channel(
+                    place,
+                    me,
+                    Permission::MoveOthers,
+                    "You can't move people between these voice channels.",
+                )
+                .await?;
+            }
+            // Only somewhere they could join themselves.
+            let to = db
+                .voice_channel_for(&channel, &identity)
+                .await
+                .map_err(|_| {
+                    Fail::Refused(Code::Invalid, "They can't join that voice channel.".into())
+                })?;
+            if to.community != community {
+                return Err(Fail::Refused(
+                    Code::NotFound,
+                    "There's no such channel.".into(),
+                ));
+            }
+            hub.publish_all(server.voice.move_to(&community, &identity, &channel, me)?);
+            Res::Ok
+        }
+        Req::DisconnectFromVoice {
+            community,
+            identity,
+        } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Voice)?;
+            let channel = voice_channel_of(server, &community, &identity)?;
+            db.may_in_channel(
+                &channel,
+                me,
+                Permission::MoveOthers,
+                "You can't take people out of this voice channel.",
+            )
+            .await?;
+            hub.publish(server.voice.disconnect(&community, &identity, me)?);
             Res::Ok
         }
         Req::Unban {
@@ -973,7 +1061,7 @@ impl Sight {
             | EventKind::Typing { channel, .. } => Some(channel.as_str()),
             EventKind::VoiceLeft { channel, .. } if self.was.contains(channel) => None,
             EventKind::VoiceLeft { channel, .. } => Some(channel.as_str()),
-            EventKind::VoiceJoined { member } | EventKind::VoiceUpdated { member } => {
+            EventKind::VoiceJoined { member, .. } | EventKind::VoiceUpdated { member, .. } => {
                 Some(member.channel.as_str())
             }
             EventKind::ChannelCreated { channel } => Some(channel.id.as_str()),
