@@ -30,6 +30,7 @@
 //! (selfchat/client#177 has the whole plan): roles beyond owner, moderator
 //! and member, and signed history ([`selfchat_proto::event`]).
 
+pub mod access;
 pub mod db;
 pub mod endpoint;
 pub mod files;

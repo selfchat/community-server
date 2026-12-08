@@ -1,49 +1,73 @@
 //! Voice channels: who's in each one, and passing voice on.
 //!
 //! The server forwards voice itself (selfchat/mailbox-server#16): each app sends its
-//! voice once, as [`AudioPacket`] datagrams on the connection it already
-//! has to the server, and the server sends each packet on to everyone else
-//! in the same voice channel as a [`VoiceAudio`], tagged with the speaker's
-//! number. Nobody with their sound off is sent anything, and nothing from
-//! someone whose microphone is off is passed on. Nothing here is kept: a
-//! voice channel empties when the server restarts, and apps join again.
+//! voice once, as [`VoiceSend`] datagrams (or [`AudioPacket`]s from older
+//! apps) on the connection it already has to the server, and the server
+//! sends each packet on to everyone else in the same voice channel as a
+//! [`VoiceAudio`], tagged with the speaker's number.
+//!
+//! **Any number of people.** Each packet says how loud it is, so the server
+//! passes on only the [`VOICES_AT_ONCE`] loudest people talking in a channel,
+//! without decoding anything. Someone talking keeps their place while they
+//! keep talking; a new voice takes the place of the quietest one only when
+//! it's clearly louder, so voices don't flicker in and out. However many
+//! people are in a channel, each listener gets at most that many voices.
+//!
+//! Nobody with their sound off is sent anything, and nothing from someone
+//! whose microphone is off (by themselves or by a moderator) is passed on.
+//! Nothing here is kept: a voice channel empties when the server restarts,
+//! and apps join again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use selfchat_proto::call::AudioPacket;
+use selfchat_proto::community::limits::VOICES_AT_ONCE;
 use selfchat_proto::community::{
-    CommunityErrorCode as Code, EventKind, LiveEvent, VoiceAudio, VoiceMember,
+    CommunityErrorCode as Code, EventKind, LiveEvent, VoiceAudio, VoiceMember, VoiceSend, SILENT,
 };
 
 use crate::store::{now_ms, Fail, Outcome};
+
+/// Quieter than this (decibels below full scale) isn't talking.
+const TALKING: u8 = 55;
+/// A speaker keeps their place this long after they last talked.
+const HOLD: Duration = Duration::from_millis(500);
+/// How much louder (in decibels) a new voice must be to take the quietest
+/// speaker's place.
+const LOUDER_BY: u8 = 6;
+/// How loud a packet from an older app, which doesn't say, counts as.
+const UNKNOWN_LEVEL: u8 = 30;
 
 /// One connection in a voice channel.
 struct Seat {
     community: String,
     member: VoiceMember,
     conn: Connection,
+    speaking: Speaking,
 }
 
 #[derive(Default)]
 struct Rooms {
     /// By connection ([`Connection::stable_id`]).
     seats: HashMap<usize, Seat>,
+    /// The seats whose voices are passed on, by channel.
+    speakers: HashMap<String, Vec<usize>>,
+    /// People a moderator turned the microphone off for, by community: it
+    /// stays off when they leave and join again, until a moderator turns
+    /// it on.
+    silenced: HashSet<(String, String)>,
     /// The next number to give someone joining.
     next: u32,
 }
 
+#[derive(Default)]
 pub struct Voice {
     rooms: Mutex<Rooms>,
-    /// The most people in one voice channel.
-    max: usize,
-}
-
-impl Default for Voice {
-    fn default() -> Self {
-        Self::new(selfchat_proto::community::limits::VOICE_CHANNEL)
-    }
+    /// The most people in any one voice channel, if this server sets one.
+    max: Option<usize>,
 }
 
 fn event(community: &str, event: EventKind) -> LiveEvent {
@@ -55,14 +79,22 @@ fn event(community: &str, event: EventKind) -> LiveEvent {
     }
 }
 
-fn left(seat: &Seat) -> LiveEvent {
+fn left(seat: &Seat, by: Option<&str>) -> LiveEvent {
     event(
         &seat.community,
         EventKind::VoiceLeft {
             channel: seat.member.channel.clone(),
             identity: seat.member.identity.clone(),
+            by: by.map(String::from),
         },
     )
+}
+
+fn not_in_voice<T>() -> Outcome<T> {
+    Err(Fail::Refused(
+        Code::NotFound,
+        "They aren't in a voice channel.".into(),
+    ))
 }
 
 /// What joining did: your entry, everyone in the channel, and the events to
@@ -73,77 +105,93 @@ pub struct Joined {
     pub events: Vec<LiveEvent>,
 }
 
+/// Where to put someone joining a voice channel.
+pub struct Joining<'a> {
+    pub community: &'a str,
+    pub channel: &'a str,
+    pub identity: &'a str,
+    pub muted: bool,
+    pub sound_off: bool,
+    /// The channel's limit, if it has one.
+    pub limit: Option<usize>,
+    /// They may join when it's full.
+    pub when_full: bool,
+}
+
 impl Voice {
-    pub fn new(max: usize) -> Self {
+    /// At most `max` people in any one voice channel.
+    pub fn with_max(max: usize) -> Self {
         Self {
-            rooms: Mutex::new(Rooms::default()),
-            max,
+            rooms: Mutex::default(),
+            max: Some(max),
         }
     }
 
     /// Puts this connection in a voice channel. Whoever it signed in as
     /// leaves any other voice channel first, on any of their connections:
     /// one voice channel per person.
-    pub fn join(
-        &self,
-        conn: &Connection,
-        community: &str,
-        channel: &str,
-        identity: &str,
-        muted: bool,
-        sound_off: bool,
-    ) -> Outcome<Joined> {
+    pub fn join(&self, conn: &Connection, to: Joining<'_>) -> Outcome<Joined> {
         let mut rooms = self.rooms.lock().expect("not poisoned");
         let key = conn.stable_id();
         let mine: Vec<usize> = rooms
             .seats
             .iter()
-            .filter(|(_, s)| s.member.identity == identity)
+            .filter(|(_, s)| s.community == to.community && s.member.identity == to.identity)
             .map(|(k, _)| *k)
             .collect();
         let others_here = rooms
             .seats
             .values()
-            .filter(|s| s.member.channel == channel && s.member.identity != identity)
+            .filter(|s| s.member.channel == to.channel && s.member.identity != to.identity)
             .count();
-        if others_here >= self.max {
+        let limit = match (to.limit.filter(|_| !to.when_full), self.max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit) = limit.filter(|l| others_here >= *l) {
             return Err(Fail::Refused(
                 Code::Full,
-                format!("This voice channel is full: it takes {} people.", self.max),
+                format!("This voice channel is full: it takes {limit} people."),
             ));
         }
         let mut events = Vec::new();
         for k in mine {
-            if let Some(seat) = rooms.seats.remove(&k) {
-                events.push(left(&seat));
+            if let Some(seat) = remove(&mut rooms, k) {
+                events.push(left(&seat, None));
             }
         }
         rooms.next = rooms.next.wrapping_add(1).max(1);
+        let silenced = rooms
+            .silenced
+            .contains(&(to.community.to_string(), to.identity.to_string()));
         let you = VoiceMember {
-            channel: channel.into(),
-            identity: identity.into(),
+            channel: to.channel.into(),
+            identity: to.identity.into(),
             id: rooms.next,
-            muted,
-            sound_off,
+            muted: to.muted,
+            sound_off: to.sound_off,
+            muted_by_moderator: silenced,
         };
         rooms.seats.insert(
             key,
             Seat {
-                community: community.into(),
+                community: to.community.into(),
                 member: you.clone(),
                 conn: conn.clone(),
+                speaking: Speaking::default(),
             },
         );
         events.push(event(
-            community,
+            to.community,
             EventKind::VoiceJoined {
                 member: you.clone(),
+                by: None,
             },
         ));
         let members = rooms
             .seats
             .values()
-            .filter(|s| s.member.channel == channel)
+            .filter(|s| s.member.channel == to.channel)
             .map(|s| s.member.clone())
             .collect();
         Ok(Joined {
@@ -156,7 +204,7 @@ impl Voice {
     /// Takes this connection out of its voice channel, if it's in one.
     pub fn leave(&self, conn: &Connection) -> Option<LiveEvent> {
         let mut rooms = self.rooms.lock().expect("not poisoned");
-        rooms.seats.remove(&conn.stable_id()).map(|s| left(&s))
+        remove(&mut rooms, conn.stable_id()).map(|s| left(&s, None))
     }
 
     /// This connection's microphone or sound changed.
@@ -172,8 +220,111 @@ impl Voice {
             &seat.community,
             EventKind::VoiceUpdated {
                 member: seat.member.clone(),
+                by: None,
             },
         ))
+    }
+
+    /// The voice channel someone is in, in a community.
+    pub fn channel_of(&self, community: &str, identity: &str) -> Option<String> {
+        let rooms = self.rooms.lock().expect("not poisoned");
+        rooms
+            .seats
+            .values()
+            .find(|s| s.community == community && s.member.identity == identity)
+            .map(|s| s.member.channel.clone())
+    }
+
+    /// A moderator (`by`) turns someone's microphone off, or lets them turn
+    /// it on again.
+    pub fn moderate(
+        &self,
+        community: &str,
+        identity: &str,
+        muted: bool,
+        by: &str,
+    ) -> Outcome<Option<LiveEvent>> {
+        let mut rooms = self.rooms.lock().expect("not poisoned");
+        let who = (community.to_string(), identity.to_string());
+        if muted {
+            rooms.silenced.insert(who);
+        } else {
+            rooms.silenced.remove(&who);
+        }
+        let Some(seat) = rooms
+            .seats
+            .values_mut()
+            .find(|s| s.community == community && s.member.identity == identity)
+        else {
+            return not_in_voice();
+        };
+        if seat.member.muted_by_moderator == muted {
+            return Ok(None);
+        }
+        seat.member.muted_by_moderator = muted;
+        Ok(Some(event(
+            community,
+            EventKind::VoiceUpdated {
+                member: seat.member.clone(),
+                by: Some(by.into()),
+            },
+        )))
+    }
+
+    /// A moderator (`by`) moves someone to another voice channel. They keep
+    /// their number, so their app knows it's still their seat.
+    pub fn move_to(
+        &self,
+        community: &str,
+        identity: &str,
+        channel: &str,
+        by: &str,
+    ) -> Outcome<Vec<LiveEvent>> {
+        let mut rooms = self.rooms.lock().expect("not poisoned");
+        let Some(key) = rooms
+            .seats
+            .iter()
+            .find(|(_, s)| s.community == community && s.member.identity == identity)
+            .map(|(k, _)| *k)
+        else {
+            return not_in_voice();
+        };
+        let from = rooms.seats[&key].member.channel.clone();
+        if from == channel {
+            return Ok(vec![]);
+        }
+        if let Some(list) = rooms.speakers.get_mut(&from) {
+            list.retain(|k| *k != key);
+        }
+        let seat = rooms.seats.get_mut(&key).expect("found above");
+        let gone = left(seat, Some(by));
+        seat.member.channel = channel.into();
+        seat.speaking = Speaking::default();
+        Ok(vec![
+            gone,
+            event(
+                community,
+                EventKind::VoiceJoined {
+                    member: seat.member.clone(),
+                    by: Some(by.into()),
+                },
+            ),
+        ])
+    }
+
+    /// A moderator (`by`) takes someone out of their voice channel.
+    pub fn disconnect(&self, community: &str, identity: &str, by: &str) -> Outcome<LiveEvent> {
+        let mut rooms = self.rooms.lock().expect("not poisoned");
+        let Some(key) = rooms
+            .seats
+            .iter()
+            .find(|(_, s)| s.community == community && s.member.identity == identity)
+            .map(|(k, _)| *k)
+        else {
+            return not_in_voice();
+        };
+        let seat = remove(&mut rooms, key).expect("found above");
+        Ok(left(&seat, Some(by)))
     }
 
     /// Who's in a community's voice channels.
@@ -209,8 +360,8 @@ impl Voice {
                 .map(|(k, _)| *k)
                 .collect();
             for k in gone {
-                if let Some(seat) = rooms.seats.remove(&k) {
-                    out.push(left(&seat));
+                if let Some(seat) = remove(&mut rooms, k) {
+                    out.push(left(&seat, None));
                 }
             }
         }
@@ -218,26 +369,34 @@ impl Voice {
     }
 
     /// A datagram from this connection: someone's voice, sent on to everyone
-    /// else in their voice channel who has sound on.
+    /// else in their voice channel who has sound on, if it's one of the
+    /// loudest voices there.
     pub fn forward(&self, conn: &Connection, datagram: &[u8]) {
-        let Some(packet) = AudioPacket::decode(datagram) else {
+        let (seq, level, opus) = if let Some(p) = VoiceSend::decode(datagram) {
+            (p.seq, p.level, p.opus)
+        } else if let Some(p) = AudioPacket::decode(datagram) {
+            (p.seq, UNKNOWN_LEVEL, p.opus)
+        } else {
             return;
         };
         let (from, targets): (u32, Vec<Connection>) = {
-            let rooms = self.rooms.lock().expect("not poisoned");
-            let Some(from) = rooms.seats.get(&conn.stable_id()) else {
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let key = conn.stable_id();
+            let Some(seat) = rooms.seats.get(&key) else {
                 return;
             };
-            if from.member.muted {
+            if seat.member.muted || seat.member.muted_by_moderator {
                 return;
             }
+            if !choose(&mut rooms, key, level, Instant::now()) {
+                return;
+            }
+            let from = &rooms.seats[&key];
             let targets = rooms
                 .seats
                 .iter()
                 .filter(|(k, s)| {
-                    **k != conn.stable_id()
-                        && s.member.channel == from.member.channel
-                        && !s.member.sound_off
+                    **k != key && s.member.channel == from.member.channel && !s.member.sound_off
                 })
                 .map(|(_, s)| s.conn.clone())
                 .collect();
@@ -246,11 +405,215 @@ impl Voice {
         if targets.is_empty() {
             return;
         }
-        let out = bytes::Bytes::from(VoiceAudio::forward(from, &packet));
+        let out = bytes::Bytes::from(VoiceAudio { from, seq, opus }.encode());
         for target in targets {
             // A full send buffer or a closing connection drops this packet
             // only; the next one comes 20 ms later.
             let _ = target.send_datagram(out.clone());
         }
+    }
+}
+
+/// Takes a seat out, and out of its channel's speakers.
+fn remove(rooms: &mut Rooms, key: usize) -> Option<Seat> {
+    let seat = rooms.seats.remove(&key)?;
+    if let Some(list) = rooms.speakers.get_mut(&seat.member.channel) {
+        list.retain(|k| *k != key);
+        if list.is_empty() {
+            rooms.speakers.remove(&seat.member.channel);
+        }
+    }
+    Some(seat)
+}
+
+/// How loud someone's been lately, for choosing whose voices to pass on.
+#[derive(Debug, Clone, Copy)]
+struct Speaking {
+    /// Decibels below full scale, smoothed so one loud or quiet packet
+    /// doesn't decide.
+    level: u8,
+    /// When they last talked.
+    talked_at: Option<Instant>,
+}
+
+impl Default for Speaking {
+    fn default() -> Self {
+        Self {
+            level: SILENT,
+            talked_at: None,
+        }
+    }
+}
+
+impl Speaking {
+    /// Notes a packet this loud; whether it's talking.
+    fn heard(&mut self, level: u8, now: Instant) -> bool {
+        self.level = ((self.level as u16 * 3 + level as u16) / 4) as u8;
+        let talking = level < TALKING;
+        if talking {
+            self.talked_at = Some(now);
+        }
+        talking
+    }
+
+    fn lately(&self, now: Instant) -> bool {
+        self.talked_at.is_some_and(|t| now.duration_since(t) < HOLD)
+    }
+}
+
+/// Whether a packet from `key` (talking or not) is passed on, given the
+/// channel's current `speakers` and how loud each person is (`None` for
+/// someone who can't be a speaker here any more).
+fn pick(
+    speakers: &mut Vec<usize>,
+    key: usize,
+    talking: bool,
+    now: Instant,
+    of: impl Fn(usize) -> Option<Speaking>,
+) -> bool {
+    speakers.retain(|k| of(*k).is_some_and(|s| s.lately(now)));
+    if speakers.contains(&key) {
+        return true;
+    }
+    let Some(mine) = of(key).filter(|_| talking) else {
+        return false;
+    };
+    if speakers.len() < VOICES_AT_ONCE {
+        speakers.push(key);
+        return true;
+    }
+    let quietest = speakers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| of(*k).map(|s| (i, s.level)))
+        .max_by_key(|(_, level)| *level);
+    match quietest {
+        Some((i, theirs)) if theirs >= mine.level.saturating_add(LOUDER_BY) => {
+            speakers[i] = key;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Notes how loud a packet from `key` is, and whether it's one of the
+/// voices passed on in its channel.
+fn choose(rooms: &mut Rooms, key: usize, level: u8, now: Instant) -> bool {
+    let Rooms {
+        seats, speakers, ..
+    } = rooms;
+    let Some(seat) = seats.get_mut(&key) else {
+        return false;
+    };
+    let talking = seat.speaking.heard(level, now);
+    let channel = seat.member.channel.clone();
+    let list = speakers.entry(channel.clone()).or_default();
+    pick(list, key, talking, now, |k| {
+        seats
+            .get(&k)
+            .filter(|s| {
+                s.member.channel == channel && !s.member.muted && !s.member.muted_by_moderator
+            })
+            .map(|s| s.speaking)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel of `n` people, numbered from 1.
+    struct Room {
+        people: HashMap<usize, Speaking>,
+        speakers: Vec<usize>,
+    }
+
+    impl Room {
+        fn new(n: usize) -> Self {
+            Self {
+                people: (1..=n).map(|k| (k, Speaking::default())).collect(),
+                speakers: vec![],
+            }
+        }
+
+        fn packet(&mut self, key: usize, level: u8, now: Instant) -> bool {
+            let talking = self.people.get_mut(&key).unwrap().heard(level, now);
+            let people = &self.people;
+            pick(&mut self.speakers, key, talking, now, |k| {
+                people.get(&k).copied()
+            })
+        }
+    }
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn only_the_loudest_few_are_passed_on() {
+        let start = Instant::now();
+        let mut room = Room::new(50);
+        let mut passed = HashSet::new();
+        for step in 0..20 {
+            for k in 1..=50 {
+                if room.packet(k, 40, at(start, step * 20)) {
+                    passed.insert(k);
+                }
+            }
+        }
+        assert_eq!(room.speakers.len(), VOICES_AT_ONCE);
+        assert_eq!(
+            passed.len(),
+            VOICES_AT_ONCE,
+            "the first few keep their places"
+        );
+    }
+
+    #[test]
+    fn a_much_louder_voice_takes_the_quietest_place() {
+        let start = Instant::now();
+        let mut room = Room::new(VOICES_AT_ONCE + 2);
+        for step in 0..10 {
+            for k in 1..=VOICES_AT_ONCE {
+                room.packet(k, 45, at(start, step * 20));
+            }
+        }
+        // A bit louder waits; much louder gets in.
+        assert!(!room.packet(VOICES_AT_ONCE + 1, 43, at(start, 200)));
+        let loud = VOICES_AT_ONCE + 2;
+        let got_in = (0..10).any(|step| room.packet(loud, 15, at(start, 200 + step * 20)));
+        assert!(got_in);
+        assert!(room.speakers.contains(&loud));
+        assert_eq!(room.speakers.len(), VOICES_AT_ONCE);
+    }
+
+    #[test]
+    fn a_place_frees_up_when_someone_stops_talking() {
+        let start = Instant::now();
+        let mut room = Room::new(VOICES_AT_ONCE + 1);
+        for k in 1..=VOICES_AT_ONCE {
+            room.packet(k, 40, start);
+        }
+        let last = VOICES_AT_ONCE + 1;
+        assert!(!room.packet(last, 40, start));
+        let later = start + HOLD + Duration::from_millis(20);
+        room.packet(1, 40, later);
+        assert!(room.packet(last, 40, later), "the others' places ran out");
+        assert!(
+            !room.packet(2, SILENT, later),
+            "silence never takes a place"
+        );
+    }
+
+    #[test]
+    fn a_speaker_who_goes_quiet_keeps_their_place_for_a_moment() {
+        let start = Instant::now();
+        let mut room = Room::new(2);
+        assert!(room.packet(1, 30, start));
+        assert!(
+            room.packet(1, SILENT, at(start, 200)),
+            "the end of a word still goes"
+        );
+        assert!(!room.packet(1, SILENT, start + HOLD + Duration::from_millis(20)));
     }
 }
