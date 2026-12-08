@@ -16,7 +16,8 @@ use selfchat_community::serve::Server;
 use selfchat_proto::call::AudioPacket;
 use selfchat_proto::community::{
     ChannelKind, CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res,
-    CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, Role,
+    CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, OverrideTarget,
+    Permission, Role, EVERYONE,
 };
 use selfchat_proto::community::{VoiceAudio, VoiceMember};
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
@@ -1216,4 +1217,78 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     assert!(
         matches!(next_voice(&mut watch).await, EventKind::VoiceLeft { identity, channel } if identity == dave_id && channel == den)
     );
+}
+
+// Roles and reports ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let code = invite_code(&alice, &id, None).await;
+    let bob = App::new(&server).await;
+    join(&bob, &code).await;
+    let general = general(&community);
+    let mut watch = bob.subscribe(0).await;
+
+    // Alice hides general from everyone but herself (the owner).
+    alice
+        .ok(Req::SetOverride {
+            place: general.clone(),
+            who: OverrideTarget::Role {
+                id: EVERYONE.into(),
+            },
+            allow: vec![],
+            deny: vec![Permission::ViewChannel],
+        })
+        .await;
+    // To Bob it's as good as deleted.
+    loop {
+        match next_event(&mut watch).await.event {
+            EventKind::ChannelDeleted { channel } => {
+                assert_eq!(channel, general);
+                break;
+            }
+            EventKind::ChannelUpdated { channel } => {
+                assert_ne!(channel.id, general, "not shown to Bob")
+            }
+            _ => {}
+        }
+    }
+    send(&alice, &general, "just us", "n1").await;
+    // Reports only reach people who may see them, so a report is the next
+    // thing Bob could see; Bob reporting Alice shows him nothing.
+    alice
+        .ok(Req::UpdateCommunity {
+            community: id.clone(),
+            name: Some("Book club 2".into()),
+            description: None,
+        })
+        .await;
+    match next_event(&mut watch).await.event {
+        EventKind::CommunityUpdated { .. } => {}
+        other => panic!("Bob saw {other:?}"),
+    }
+    bob.ok(Req::Report {
+        community: id.clone(),
+        message: None,
+        identity: Some(alice.id()),
+        reason: "Testing".into(),
+    })
+    .await;
+    bob.refused(
+        Req::Reports {
+            community: id.clone(),
+        },
+        Code::NotAllowed,
+    )
+    .await;
+    match alice.ok(Req::Reports { community: id }).await {
+        Res::Reports { reports } => assert_eq!(reports.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    bob.close().await;
+    alice.close().await;
 }

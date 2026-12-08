@@ -9,13 +9,17 @@ use rand::RngCore;
 use selfchat_proto::community::{
     limits, Category, Channel, ChannelKind, CommunityErrorCode as Code, CommunityFile,
     CommunityState, CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory,
-    LiveEvent, Member, Message, Pinned, Reaction, Role,
+    LiveEvent, Member, Message, Permission, Pinned, Reaction, Role,
 };
 use selfchat_proto::identity::IdentityId;
 use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 
+use crate::access::{self, need, require, At};
+
+mod roles;
 use crate::db::{meta, Db};
 use crate::now;
+pub use roles::Online;
 
 /// Why a request didn't go ahead.
 #[derive(Debug)]
@@ -103,11 +107,6 @@ fn role_from(text: &str) -> Role {
     }
 }
 
-/// Owners and moderators look after channels, invites and members.
-pub fn can_manage(role: Role) -> bool {
-    matches!(role, Role::Owner | Role::Moderator)
-}
-
 fn kind_text(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Text => "text",
@@ -192,20 +191,8 @@ async fn member_in(conn: &mut AnyConnection, community: &str, identity: &str) ->
     }
 }
 
-/// [`Db::manager_role`], inside a transaction.
-async fn manager_in(conn: &mut AnyConnection, community: &str, identity: &str) -> Outcome<Role> {
-    let role = member_in(conn, community, identity).await?;
-    if !can_manage(role) {
-        return refuse(
-            Code::NotAllowed,
-            "Only the owner and moderators can do that.",
-        );
-    }
-    Ok(role)
-}
-
-/// For changing or deleting a channel, inside a transaction: you're in its
-/// community with a say over channels, and the channel is still there.
+/// For changing or deleting a channel, inside a transaction: you may
+/// manage channels there, and the channel is still there.
 async fn channel_manager_in(
     conn: &mut AnyConnection,
     community: &str,
@@ -213,24 +200,15 @@ async fn channel_manager_in(
     by: &str,
     what: &str,
 ) -> Outcome<()> {
-    let Some(role) = role_in(conn, community, by).await? else {
-        return refuse(Code::NotFound, "There's no such channel.");
-    };
-    let found: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM channels WHERE id = $1 AND community = $2")
-            .bind(channel)
-            .bind(community)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if found.is_none() {
-        return refuse(Code::NotFound, "There's no such channel.");
-    }
-    if !can_manage(role) {
-        return refuse(
-            Code::NotAllowed,
-            &format!("Only the owner and moderators can {what} channels."),
-        );
-    }
+    require(
+        conn,
+        community,
+        by,
+        At::Channel(channel),
+        Permission::ManageChannels,
+        &format!("You can't {what} this channel."),
+    )
+    .await?;
     Ok(())
 }
 
@@ -263,15 +241,55 @@ type InviteRow = (String, String, i64, Option<i64>, Option<i64>);
 /// identity, role, joined_at, and their profile's name and colour if set.
 type MemberRow = (String, String, i64, Option<String>, Option<String>);
 
-fn member_from((identity, role, joined_at, name, name_color): MemberRow, online: bool) -> Member {
-    Member {
+/// A member as the protocol has them; `roles` the community's roles.
+async fn member_from(
+    conn: &mut AnyConnection,
+    community: &str,
+    (identity, role, joined_at, name, name_color): MemberRow,
+    online: bool,
+    roles: &[selfchat_proto::community::CommunityRole],
+) -> Outcome<Member> {
+    let theirs = access::member_roles_in(conn, community, &identity).await?;
+    let owner = role_from(&role) == Role::Owner;
+    let set = selfchat_proto::community::permissions(
+        selfchat_proto::community::Who {
+            identity: &identity,
+            owner,
+            roles: &theirs,
+        },
+        roles,
+        selfchat_proto::community::Place::community(),
+    );
+    Ok(Member {
+        role: access::tier(owner, &set),
         identity,
-        role: role_from(&role),
         joined_at,
         online,
         name: name.unwrap_or_default(),
         name_color: name_color.filter(|c| !c.is_empty()),
-    }
+        roles: theirs,
+    })
+}
+
+/// One member, as they are now, if they're in the community.
+async fn one_member_in(
+    conn: &mut AnyConnection,
+    community: &str,
+    identity: &str,
+    online: bool,
+) -> Outcome<Option<Member>> {
+    let row: Option<MemberRow> = sqlx::query_as(
+        "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m          LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 AND m.identity = $2",
+    )
+    .bind(community)
+    .bind(identity)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let roles = access::roles_in(conn, community).await?;
+    Ok(Some(
+        member_from(conn, community, row, online, &roles).await?,
+    ))
 }
 
 /// Someone's name and name colour, as they set them.
@@ -318,8 +336,19 @@ fn clean_member_name(name: &str) -> Outcome<String> {
     Ok(name)
 }
 
-type ChannelRow = (String, String, String, String, String, Option<String>, i64);
-const CHANNEL_COLUMNS: &str = "id, community, name, kind, topic, category, position";
+type ChannelRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    String,
+);
+const CHANNEL_COLUMNS: &str =
+    "id, community, name, kind, topic, category, position, follows_category, overrides";
 
 fn channel_from(row: &ChannelRow) -> Channel {
     Channel {
@@ -328,6 +357,21 @@ fn channel_from(row: &ChannelRow) -> Channel {
         name: row.2.clone(),
         kind: kind_from(&row.3),
         topic: row.4.clone(),
+        category: row.5.clone(),
+        follows_category: row.7 != 0,
+        overrides: access::overrides_from(&row.8),
+    }
+}
+
+/// A category's id, name, position and overrides.
+type CategoryRow = (String, String, i64, String);
+
+fn category_from(community: &str, (id, name, _, overrides): &CategoryRow) -> Category {
+    Category {
+        id: id.clone(),
+        community: community.into(),
+        name: name.clone(),
+        overrides: access::overrides_from(overrides),
     }
 }
 
@@ -438,6 +482,42 @@ impl Db {
         }
     }
 
+    /// What someone may do in a community as a whole; refuses if they
+    /// aren't in it.
+    pub async fn community_permissions(
+        &self,
+        community: &str,
+        identity: &str,
+    ) -> Outcome<std::collections::BTreeSet<Permission>> {
+        let mut conn = self.pool().acquire().await?;
+        Ok(access::access_in(&mut conn, community, identity)
+            .await?
+            .community())
+    }
+
+    /// Whether someone in a community may do this there.
+    pub async fn may(
+        &self,
+        community: &str,
+        identity: &str,
+        permission: Permission,
+    ) -> Outcome<bool> {
+        Ok(self
+            .community_permissions(community, identity)
+            .await?
+            .contains(&permission))
+    }
+
+    /// The channels someone can see in a community (none if they aren't in it).
+    pub async fn visible_channels(
+        &self,
+        community: &str,
+        identity: &str,
+    ) -> Outcome<std::collections::HashSet<String>> {
+        let mut conn = self.pool().acquire().await?;
+        access::visible_channels_in(&mut conn, community, identity).await
+    }
+
     /// The communities on this server someone is in.
     pub async fn communities_of(&self, identity: &str) -> Outcome<Vec<String>> {
         let rows: Vec<(String,)> =
@@ -512,6 +592,37 @@ impl Db {
             .bind(key)
             .execute(&mut *conn)
             .await?;
+        // The roles every community starts with.
+        let starting = [
+            (
+                selfchat_proto::community::EVERYONE,
+                "everyone",
+                None,
+                0,
+                false,
+                Permission::EVERYONE_DEFAULT,
+            ),
+            (
+                "moderators",
+                "Moderators",
+                Some("aqua"),
+                1,
+                true,
+                Permission::MODERATOR_DEFAULT,
+            ),
+        ];
+        for (id, name, color, position, listed, permissions) in starting {
+            sqlx::query("INSERT INTO roles (community, id, name, color, position, listed, permissions) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                .bind(key)
+                .bind(id)
+                .bind(name)
+                .bind(color)
+                .bind(position as i64)
+                .bind(listed as i64)
+                .bind(serde_json::to_string(permissions)?)
+                .execute(&mut *conn)
+                .await?;
+        }
         tx.commit().await?;
         self.summary(key).await
     }
@@ -558,51 +669,60 @@ impl Db {
         // read is then replayed to the app by catching up (it's the whole
         // thing each time), never missed.
         let latest = self.latest_event().await?;
-        let role = self.member_role(community, identity).await?;
-        let summary = self.summary(community).await?;
+        let mut conn = self.pool().acquire().await?;
+        let conn = &mut *conn;
+        let me = access::access_in(conn, community, identity).await?;
+        let manage = me.community().contains(&Permission::ManageChannels);
+        let visible = access::visible_channels_in(conn, community, identity).await?;
+        let summary = summary_in(conn, community).await?;
         let rows: Vec<ChannelRow> = sqlx::query_as(sql(format!(
             "SELECT {CHANNEL_COLUMNS} FROM channels WHERE community = $1 ORDER BY position, id"
         )))
         .bind(community)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
+        // Only the channels you can see; categories with none of them only
+        // for people who look after channels.
+        let rows: Vec<ChannelRow> = rows
+            .into_iter()
+            .filter(|r| visible.contains(&r.0))
+            .collect();
         let channels = rows.iter().map(channel_from).collect();
-        let categories: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT id, name, position FROM categories WHERE community = $1 ORDER BY position, id",
+        let categories: Vec<CategoryRow> = sqlx::query_as(
+            "SELECT id, name, position, overrides FROM categories WHERE community = $1 ORDER BY position, id",
         )
         .bind(community)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
+        let categories: Vec<CategoryRow> = categories
+            .into_iter()
+            .filter(|k| manage || rows.iter().any(|c| c.5.as_deref() == Some(k.0.as_str())))
+            .collect();
         let layout = layout_from(&rows, &categories);
         let categories = categories
-            .into_iter()
-            .map(|(id, name, _)| Category {
-                id,
-                community: community.to_string(),
-                name,
-            })
+            .iter()
+            .map(|k| category_from(community, k))
             .collect();
-        let members: Vec<MemberRow> = sqlx::query_as(
-            "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m \
-             LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 ORDER BY m.joined_at, m.identity",
+        let member_rows: Vec<MemberRow> = sqlx::query_as(
+            "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m              LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 ORDER BY m.joined_at, m.identity",
         )
         .bind(community)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
-        let members = members
-            .into_iter()
-            .map(|row| {
-                let online = online(&row.0);
-                member_from(row, online)
-            })
-            .collect();
+        let mut members = Vec::with_capacity(member_rows.len());
+        for row in member_rows {
+            let is_online = online(&row.0);
+            members.push(member_from(conn, community, row, is_online, &me.all).await?);
+        }
         Ok(CommunityState {
             summary,
             channels,
             categories,
             layout,
             members,
-            role,
+            role: me.tier(),
+            roles: me.all.clone(),
+            owner: access::owner_in(conn, community).await?.unwrap_or_default(),
             latest,
             // Who's in voice is filled in by whoever knows (`serve`).
             voice: Vec::new(),
@@ -622,9 +742,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        if member_in(conn, community, by).await? != Role::Owner {
-            return refuse(Code::NotAllowed, "Only the owner can change the community.");
-        }
+        require(
+            conn,
+            community,
+            by,
+            At::Community,
+            Permission::ManageCommunity,
+            "You can't change this community.",
+        )
+        .await?;
         if let Some(name) = &name {
             sqlx::query("UPDATE communities SET name = $1 WHERE id = $2")
                 .bind(name)
@@ -684,7 +810,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        member_in(conn, community, by).await?;
+        require(
+            conn,
+            community,
+            by,
+            At::Community,
+            Permission::Invite,
+            "You can't invite people here.",
+        )
+        .await?;
         sqlx::query("INSERT INTO invites (code, community, made_by, uses, max_uses, expires_at, revoked, created_at) VALUES ($1, $2, $3, 0, $4, $5, 0, $6)")
             .bind(&code)
             .bind(community)
@@ -721,7 +855,8 @@ impl Db {
     /// A community's invites that still work. Owners and moderators see
     /// all; others see their own.
     pub async fn invites(&self, community: &str, by: &str) -> Outcome<Vec<Invite>> {
-        let role = self.member_role(community, by).await?;
+        // People who can remove members look after everyone's invites.
+        let manage = self.may(community, by, Permission::RemoveMembers).await?;
         let rows: Vec<InviteRow> = sqlx::query_as(
             "SELECT code, made_by, uses, max_uses, expires_at FROM invites WHERE community = $1 AND revoked = 0 \
              AND (expires_at IS NULL OR expires_at > $2) AND (max_uses IS NULL OR uses < max_uses) ORDER BY created_at",
@@ -732,7 +867,7 @@ impl Db {
         .await?;
         let mut out = vec![];
         for (code, made_by, uses, max_uses, expires_at) in rows {
-            if !can_manage(role) && made_by != by {
+            if !manage && made_by != by {
                 continue;
             }
             out.push(Invite {
@@ -750,7 +885,7 @@ impl Db {
 
     /// Stops an invite working: its maker, or an owner or moderator.
     pub async fn revoke_invite(&self, community: &str, code: &str, by: &str) -> Outcome<()> {
-        let role = self.member_role(community, by).await?;
+        let manage = self.may(community, by, Permission::RemoveMembers).await?;
         let made_by: Option<(String,)> =
             sqlx::query_as("SELECT made_by FROM invites WHERE code = $1 AND community = $2")
                 .bind(code)
@@ -760,10 +895,10 @@ impl Db {
         let Some((made_by,)) = made_by else {
             return refuse(Code::NotFound, "This invite doesn't exist.");
         };
-        if made_by != by && !can_manage(role) {
+        if made_by != by && !manage {
             return refuse(
                 Code::NotAllowed,
-                "Only whoever made an invite, the owner and moderators can stop it.",
+                "Only whoever made an invite, and people who can remove members, can turn it off.",
             );
         }
         sqlx::query("UPDATE invites SET revoked = 1 WHERE code = $1")
@@ -834,14 +969,12 @@ impl Db {
             .bind(joined_at)
             .execute(&mut *conn)
             .await?;
-        let (name, name_color) = profile_in(conn, identity).await?;
-        let member = Member {
-            identity: identity.into(),
-            role: Role::Member,
-            joined_at,
-            online: true,
-            name,
-            name_color,
+        let _ = joined_at;
+        let Some(member) = one_member_in(conn, &community, identity, true).await? else {
+            return Err(Fail::Refused(
+                Code::Server,
+                "Joining didn't finish. Try again.".into(),
+            ));
         };
         let event = record(conn, &community, EventKind::MemberJoined { member }).await?;
         tx.commit().await?;
@@ -873,15 +1006,30 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        let my_role = manager_in(conn, community, by).await?;
+        let me = access::access_in(conn, community, by).await?;
+        let mine = me.community();
+        if ban {
+            need(&mine, Permission::BanMembers, "You can't ban people here.")?;
+        } else {
+            need(
+                &mine,
+                Permission::RemoveMembers,
+                "You can't remove people here.",
+            )?;
+        }
         if identity == by {
             return refuse(Code::Invalid, "You can't remove yourself. Leave instead.");
         }
         let their_role = role_in(conn, community, identity).await?;
-        if matches!(their_role, Some(Role::Owner))
-            || (my_role == Role::Moderator && matches!(their_role, Some(Role::Moderator)))
-        {
-            return refuse(Code::NotAllowed, "You can't remove them.");
+        if their_role.is_some() {
+            // Only people below you: never the owner, never your equals.
+            let them = access::access_in(conn, community, identity).await?;
+            if them.owner || them.rank() >= me.rank() {
+                return refuse(
+                    Code::NotAllowed,
+                    "You can only remove people whose roles are below yours.",
+                );
+            }
         }
         if ban {
             sqlx::query("INSERT INTO bans (community, identity, banned_at) VALUES ($1, $2, $3) ON CONFLICT (community, identity) DO NOTHING")
@@ -904,7 +1052,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        manager_in(conn, community, by).await?;
+        require(
+            conn,
+            community,
+            by,
+            At::Community,
+            Permission::BanMembers,
+            "You can't unban people here.",
+        )
+        .await?;
         sqlx::query("DELETE FROM bans WHERE community = $1 AND identity = $2")
             .bind(community)
             .bind(identity)
@@ -928,18 +1084,32 @@ impl Db {
         }
     }
 
-    /// The channel and its community, for someone in it.
-    pub async fn channel_for(&self, channel: &str, identity: &str) -> Outcome<(String, Role)> {
+    /// The channel's community and what someone may do there, if they can
+    /// see it. A channel they can't see is "no such channel".
+    pub async fn channel_for(
+        &self,
+        channel: &str,
+        identity: &str,
+    ) -> Outcome<(String, std::collections::BTreeSet<Permission>)> {
         let community = self.channel_community(channel).await?;
-        match self.role(&community, identity).await? {
-            Some(role) => Ok((community, role)),
-            None => refuse(Code::NotFound, "There's no such channel."),
-        }
+        let mut conn = self.pool().acquire().await?;
+        let me = match access::access_in(&mut conn, &community, identity).await {
+            Ok(me) => me,
+            Err(Fail::Refused(..)) => return refuse(Code::NotFound, "There's no such channel."),
+            Err(e) => return Err(e),
+        };
+        let set = me.at(&mut conn, &community, At::Channel(channel)).await?;
+        Ok((community, set))
     }
 
     /// A voice channel's community, for someone who may join it.
     pub async fn voice_channel_for(&self, channel: &str, identity: &str) -> Outcome<String> {
-        let (community, _) = self.channel_for(channel, identity).await?;
+        let (community, set) = self.channel_for(channel, identity).await?;
+        need(
+            &set,
+            Permission::JoinVoice,
+            "You can't join this voice channel.",
+        )?;
         let row: Option<(String,)> = sqlx::query_as("SELECT kind FROM channels WHERE id = $1")
             .bind(channel)
             .fetch_optional(self.pool())
@@ -963,7 +1133,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        manager_in(conn, community, by).await?;
+        require(
+            conn,
+            community,
+            by,
+            category.map_or(At::Community, At::Category),
+            Permission::ManageChannels,
+            "You can't add channels here.",
+        )
+        .await?;
         if let Some(category) = category {
             let found: Option<(String,)> =
                 sqlx::query_as("SELECT id FROM categories WHERE id = $1 AND community = $2")
@@ -995,6 +1173,9 @@ impl Db {
             name,
             kind,
             topic: String::new(),
+            category: category.map(String::from),
+            follows_category: true,
+            overrides: vec![],
         };
         sqlx::query("INSERT INTO channels (id, community, name, kind, topic, category, position) VALUES ($1, $2, $3, $4, '', $5, $6)")
             .bind(&channel.id)
@@ -1110,7 +1291,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        manager_in(conn, community, by).await?;
+        require(
+            conn,
+            community,
+            by,
+            At::Community,
+            Permission::ManageChannels,
+            "You can't add categories here.",
+        )
+        .await?;
         let (next,): (Option<i64>,) =
             sqlx::query_as("SELECT MAX(position) + 1 FROM categories WHERE community = $1")
                 .bind(community)
@@ -1120,6 +1309,7 @@ impl Db {
             id: new_id(),
             community: community.into(),
             name,
+            overrides: vec![],
         };
         sqlx::query(
             "INSERT INTO categories (id, community, name, position) VALUES ($1, $2, $3, $4)",
@@ -1167,7 +1357,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        manager_in(conn, &community, by).await?;
+        require(
+            conn,
+            &community,
+            by,
+            At::Category(category),
+            Permission::ManageChannels,
+            "You can't change this category.",
+        )
+        .await?;
         let done = sqlx::query("UPDATE categories SET name = $1 WHERE id = $2")
             .bind(&name)
             .bind(category)
@@ -1176,10 +1374,16 @@ impl Db {
         if done.rows_affected() != 1 {
             return refuse(Code::NotFound, "There's no such category.");
         }
+        let (overrides,): (String,) =
+            sqlx::query_as("SELECT overrides FROM categories WHERE id = $1")
+                .bind(category)
+                .fetch_one(&mut *conn)
+                .await?;
         let updated = Category {
             id: category.into(),
             community: community.clone(),
             name,
+            overrides: access::overrides_from(&overrides),
         };
         let event = record(
             conn,
@@ -1200,7 +1404,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        manager_in(conn, &community, by).await?;
+        require(
+            conn,
+            &community,
+            by,
+            At::Category(category),
+            Permission::ManageChannels,
+            "You can't delete this category.",
+        )
+        .await?;
         let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM categories WHERE id = $1")
             .bind(category)
             .fetch_optional(&mut *conn)
@@ -1255,7 +1467,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        manager_in(conn, community, by).await?;
+        require(
+            conn,
+            community,
+            by,
+            At::Community,
+            Permission::ManageChannels,
+            "You can't move channels here.",
+        )
+        .await?;
         let channels: Vec<(String,)> =
             sqlx::query_as("SELECT id FROM channels WHERE community = $1")
                 .bind(community)
@@ -1393,15 +1613,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        let Some(role) = role_in(conn, &community, by).await? else {
-            return refuse(Code::NotFound, "There's no such channel.");
-        };
-        if !can_manage(role) {
-            return refuse(
-                Code::NotAllowed,
-                "Only the owner and moderators can pin messages.",
-            );
-        }
+        require(
+            conn,
+            &community,
+            by,
+            At::Channel(&message.channel),
+            Permission::ManageMessages,
+            "You can't pin messages in this channel.",
+        )
+        .await?;
         let changed = if on {
             sqlx::query("UPDATE messages SET pinned_by = $1, pinned_at = $2 WHERE id = $3 AND pinned_at IS NULL")
                 .bind(by)
@@ -1446,7 +1666,12 @@ impl Db {
         mime: &str,
         size: u64,
     ) -> Outcome<(String, String, String)> {
-        let (community, _) = self.channel_for(channel, by).await?;
+        let (community, set) = self.channel_for(channel, by).await?;
+        need(
+            &set,
+            Permission::AttachFiles,
+            "You can't send files in this channel.",
+        )?;
         if size > limits::FILE {
             return refuse(
                 Code::Invalid,
@@ -1507,11 +1732,23 @@ impl Db {
         let Some((fid, name, mime, size, width, height, community, message, uploader)) = row else {
             return refuse(Code::NotFound, "There's no such file.");
         };
-        // Until it's in a message, only whoever uploaded it.
+        // Until it's in a message, only whoever uploaded it; then whoever
+        // can see the message's channel.
         let allowed = match message {
-            Some(_) => self.role(&community, by).await?.is_some(),
+            Some(_) => {
+                let channel: Option<(String,)> =
+                    sqlx::query_as("SELECT channel FROM files WHERE id = $1")
+                        .bind(&fid)
+                        .fetch_optional(self.pool())
+                        .await?;
+                match channel {
+                    Some((channel,)) => self.channel_for(&channel, by).await.is_ok(),
+                    None => false,
+                }
+            }
             None => uploader == by,
         };
+        let _ = community;
         if !allowed {
             return refuse(Code::NotFound, "There's no such file.");
         }
@@ -1591,8 +1828,21 @@ impl Db {
         // there, the nonce not used by a twin request, and the message
         // numbered after the last one in its channel.
         lock_community(conn, &community).await?;
-        if role_in(conn, &community, by).await?.is_none() {
-            return refuse(Code::NotFound, "There's no such channel.");
+        let (_, allowed) = require(
+            conn,
+            &community,
+            by,
+            At::Channel(channel),
+            Permission::SendMessages,
+            "You can't send messages in this channel.",
+        )
+        .await?;
+        if !files.is_empty() {
+            need(
+                &allowed,
+                Permission::AttachFiles,
+                "You can't send files in this channel.",
+            )?;
         }
         let channel_here: Option<(String,)> =
             sqlx::query_as("SELECT id FROM channels WHERE id = $1")
@@ -1717,9 +1967,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        if role_in(conn, &community, by).await?.is_none() {
-            return refuse(Code::NotFound, "There's no such channel.");
-        }
+        require(
+            conn,
+            &community,
+            by,
+            At::Channel(&message.channel),
+            Permission::ViewChannel,
+            "There's no such channel.",
+        )
+        .await?;
         let row: Option<MessageRow> = sqlx::query_as(sql(format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = $1"
         )))
@@ -1766,9 +2022,10 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        let Some(role) = role_in(conn, &community, by).await? else {
-            return refuse(Code::NotFound, "There's no such channel.");
-        };
+        let me = access::access_in(conn, &community, by).await?;
+        let here = me
+            .at(conn, &community, At::Channel(&message.channel))
+            .await?;
         let author: Option<(String,)> = sqlx::query_as("SELECT author FROM messages WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *conn)
@@ -1776,7 +2033,7 @@ impl Db {
         let Some((author,)) = author else {
             return refuse(Code::NotFound, "There's no such message.");
         };
-        if author != by && !can_manage(role) {
+        if author != by && !here.contains(&Permission::ManageMessages) {
             return refuse(Code::NotAllowed, "You can only delete your own messages.");
         }
         sqlx::query("DELETE FROM reactions WHERE message = $1")
@@ -1818,9 +2075,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
-        if role_in(conn, &community, by).await?.is_none() {
-            return refuse(Code::NotFound, "There's no such channel.");
-        }
+        require(
+            conn,
+            &community,
+            by,
+            At::Channel(&message.channel),
+            Permission::AddReactions,
+            "You can't react in this channel.",
+        )
+        .await?;
         let here: Option<(String,)> = sqlx::query_as("SELECT id FROM messages WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *conn)
@@ -1908,17 +2171,8 @@ impl Db {
         .await?;
         let mut events = Vec::with_capacity(communities.len());
         for (community,) in &communities {
-            let row: Option<MemberRow> = sqlx::query_as(
-                "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m \
-                 LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 AND m.identity = $2",
-            )
-            .bind(community)
-            .bind(identity)
-            .fetch_optional(&mut *conn)
-            .await?;
             // Online: they're the one asking.
-            if let Some(row) = row {
-                let member = member_from(row, true);
+            if let Some(member) = one_member_in(conn, community, identity, true).await? {
                 events.push(record(conn, community, EventKind::MemberUpdated { member }).await?);
             }
         }
@@ -1986,6 +2240,11 @@ async fn drop_member(
     community: &str,
     identity: &str,
 ) -> Outcome<LiveEvent> {
+    sqlx::query("DELETE FROM member_roles WHERE community = $1 AND identity = $2")
+        .bind(community)
+        .bind(identity)
+        .execute(&mut *conn)
+        .await?;
     let gone = sqlx::query("DELETE FROM members WHERE community = $1 AND identity = $2")
         .bind(community)
         .bind(identity)
@@ -2042,7 +2301,7 @@ fn group_reactions(rows: Vec<(String, String)>) -> Vec<Reaction> {
     out
 }
 
-fn layout_from(channels: &[ChannelRow], categories: &[(String, String, i64)]) -> Layout {
+fn layout_from(channels: &[ChannelRow], categories: &[CategoryRow]) -> Layout {
     let in_order = |category: Option<&str>| {
         let mut list: Vec<&ChannelRow> = channels
             .iter()
@@ -2055,7 +2314,7 @@ fn layout_from(channels: &[ChannelRow], categories: &[(String, String, i64)]) ->
         loose: in_order(None),
         categories: categories
             .iter()
-            .map(|(id, _, _)| LayoutCategory {
+            .map(|(id, _, _, _)| LayoutCategory {
                 id: id.clone(),
                 channels: in_order(Some(id)),
             })
@@ -2070,8 +2329,8 @@ async fn layout_in(conn: &mut AnyConnection, community: &str) -> Outcome<Layout>
     .bind(community)
     .fetch_all(&mut *conn)
     .await?;
-    let categories: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT id, name, position FROM categories WHERE community = $1 ORDER BY position, id",
+    let categories: Vec<CategoryRow> = sqlx::query_as(
+        "SELECT id, name, position, overrides FROM categories WHERE community = $1 ORDER BY position, id",
     )
     .bind(community)
     .fetch_all(&mut *conn)

@@ -3072,8 +3072,8 @@ dependencies = [
 
 [[package]]
 name = "selfchat-proto"
-version = "0.32.0"
-source = "git+https://github.com/selfchat/proto?branch=community-member-names#8c4ceaa0fc1a81644eef95c97bdc2a8827e2d53e"
+version = "0.33.0"
+source = "git+https://github.com/selfchat/proto?branch=community-roles-and-reports#e6a6fa2f64a2f46628bcaf54b16d6d005561774a"
 dependencies = [
  "base64 0.22.1",
  "bip39",
