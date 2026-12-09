@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
@@ -11,8 +11,7 @@ repository = "https://github.com/selfchat/community-server"
 
 [workspace.dependencies]
 # The shared protocol, from selfchat/proto by tag (see CONTRIBUTING.md).
-# v0.35.0 once selfchat/proto#25 merges and is tagged
-selfchat-proto = { git = "https://github.com/selfchat/proto", rev = "7558ea66101be84b4b2e8a04c4e98d6bc4725786" }
+selfchat-proto = { git = "https://github.com/selfchat/proto", tag = "v0.36.0" }
 
 anyhow = "1"
 base64 = "0.22"

@@ -20,7 +20,8 @@ jobs:
     uses: ./.github/workflows/release-steps.yml
     with:
       runner: ${{ vars.RELEASE_RUNNER || '"ubuntu-latest"' }}
-    secrets: inherit
+    secrets:
+      COMMUNITY_RELEASES_DEPLOY_KEY: ${{ secrets.COMMUNITY_RELEASES_DEPLOY_KEY }}
 
   fallback:
     needs: github
@@ -28,4 +29,5 @@ jobs:
     uses: ./.github/workflows/release-steps.yml
     with:
       runner: ${{ vars.RELEASE_FALLBACK_RUNNER || '["self-hosted","ARM64"]' }}
-    secrets: inherit
+    secrets:
+      COMMUNITY_RELEASES_DEPLOY_KEY: ${{ secrets.COMMUNITY_RELEASES_DEPLOY_KEY }}

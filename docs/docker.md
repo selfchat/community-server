@@ -38,16 +38,14 @@ selfchat/community-server instead of pulling it:
 
 ```sh
 cd deploy
-GH_TOKEN=$(gh auth token) docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-The build fetches the protocol from selfchat/proto, private for now, with a
-GitHub token that can read it. The token is used during that one step and
-doesn't stay in the image. With `docker build` you can use your SSH agent
-instead:
+The build fetches the protocol from the public selfchat/proto over https, so it
+needs no key or token. Or build the image on its own:
 
 ```sh
-docker build --ssh default -f deploy/Dockerfile -t ghcr.io/selfchat/community .
+docker build -f deploy/Dockerfile -t ghcr.io/selfchat/community .
 ```
 
 ## 2. Become the owner
