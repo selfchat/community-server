@@ -11,8 +11,7 @@ repository = "https://github.com/selfchat/community-server"
 
 [workspace.dependencies]
 # The shared protocol, from selfchat/proto by tag (see CONTRIBUTING.md).
-# Moves to tag v0.36.0 once selfchat/proto#26 is tagged.
-selfchat-proto = { git = "https://github.com/selfchat/proto", rev = "0efcafd9760890078143f0b6c1b9c8fdaa73ba7c" }
+selfchat-proto = { git = "https://github.com/selfchat/proto", tag = "v0.36.0" }
 
 anyhow = "1"
 base64 = "0.22"
