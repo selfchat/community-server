@@ -1,18 +1,10 @@
 # Builds the image from this checkout instead of pulling it, for trying
 # changes before they're released:
 #
-#   GH_TOKEN=$(gh auth token) docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-#
-# The build fetches selfchat/proto (private for now) with a GitHub token
-# that can read it. The token doesn't stay in the image.
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 services:
   selfchat-community:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      secrets: [github_token]
-
-secrets:
-  github_token:
-    environment: GH_TOKEN

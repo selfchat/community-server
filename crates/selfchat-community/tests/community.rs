@@ -1432,3 +1432,158 @@ async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
     bob.close().await;
     alice.close().await;
 }
+
+impl App {
+    /// Adds an emoji: the request frame, then the picture's bytes.
+    async fn add_emoji(&self, community: &str, name: &str, mime: &str, bytes: &[u8]) -> Res {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        let req = Req::AddEmoji {
+            community: community.into(),
+            name: name.into(),
+            mime: mime.into(),
+            size: bytes.len() as u64,
+        };
+        send.write_all(&encode_frame(&req).unwrap()).await.unwrap();
+        // A refused emoji may stop reading before every byte is sent.
+        let _ = send.write_all(bytes).await;
+        let _ = send.finish();
+        read(&mut recv).await
+    }
+}
+
+#[tokio::test]
+async fn search_finds_messages_only_in_channels_you_can_see() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let bob = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let channel = general(&community);
+    join(&bob, &invite_code(&alice, &id, None).await).await;
+    send(&alice, &channel, "Lunch on Friday", "s1").await;
+    send(&alice, &channel, "Dinner on Friday", "s2").await;
+
+    let query = |words: &str| selfchat_proto::community::SearchQuery {
+        words: words.into(),
+        limit: 10,
+        ..Default::default()
+    };
+    match bob
+        .ok(Req::Search {
+            community: id.clone(),
+            query: query("friday dinner"),
+        })
+        .await
+    {
+        Res::Messages { messages, more } => {
+            assert!(!more);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].text, "Dinner on Friday");
+        }
+        other => panic!("{other:?}"),
+    }
+    bob.refused(
+        Req::Search {
+            community: id.clone(),
+            query: query(""),
+        },
+        Code::Invalid,
+    )
+    .await;
+    let carol = App::new(&server).await;
+    carol
+        .refused(
+            Req::Search {
+                community: id,
+                query: query("friday"),
+            },
+            Code::NotFound,
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn community_emoji_are_added_shared_downloaded_and_removed() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let bob = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let joined = join(&bob, &invite_code(&alice, &id, None).await).await;
+    let mut live = bob.subscribe(joined.latest).await;
+
+    let picture: Vec<u8> = (0..5_000u32).map(|i| (i % 253) as u8).collect();
+    // Bob isn't allowed; neither is a picture of the wrong kind or size.
+    match bob.add_emoji(&id, "wave", "image/png", &picture).await {
+        Res::Error { code, .. } => assert_eq!(code, Code::NotAllowed),
+        other => panic!("{other:?}"),
+    }
+    for (name, mime, bytes) in [
+        ("Bad", "image/png", picture.clone()),
+        ("jpeg", "image/jpeg", picture.clone()),
+        ("huge", "image/png", vec![0u8; 256 * 1024 + 1]),
+    ] {
+        match alice.add_emoji(&id, name, mime, &bytes).await {
+            Res::Error { code, .. } => assert_eq!(code, Code::Invalid, "{name}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let wave = match alice.add_emoji(&id, "wave", "image/png", &picture).await {
+        Res::Emoji { emoji } => emoji,
+        other => panic!("{other:?}"),
+    };
+    match alice.add_emoji(&id, "wave", "image/png", &picture).await {
+        Res::Error { code, .. } => assert_eq!(code, Code::Invalid, "name taken"),
+        other => panic!("{other:?}"),
+    }
+    match next_event(&mut live).await.event {
+        EventKind::EmojiChanged { emoji } => assert_eq!(emoji, vec![wave.clone()]),
+        other => panic!("{other:?}"),
+    }
+    // A plain member sees it in the community and can download its picture.
+    match bob.ok(Req::Community { community: id.clone() }).await {
+        Res::Community { community } => assert_eq!(community.emoji, vec![wave.clone()]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(bob.download(&wave.file).await, Ok(picture.clone()));
+    assert_eq!(server.files_swept().await, 0, "the picture is kept");
+    // Someone outside the community can't.
+    let carol = App::new(&server).await;
+    assert_eq!(carol.download(&wave.file).await, Err(Code::NotFound));
+
+    bob.refused(
+        Req::RenameEmoji {
+            emoji: wave.id.clone(),
+            name: "hello".into(),
+        },
+        Code::NotAllowed,
+    )
+    .await;
+    match alice
+        .ok(Req::RenameEmoji {
+            emoji: wave.id.clone(),
+            name: "hello".into(),
+        })
+        .await
+    {
+        Res::Emoji { emoji } => assert_eq!(emoji.name, "hello"),
+        other => panic!("{other:?}"),
+    }
+    next_event(&mut live).await;
+    bob.refused(Req::RemoveEmoji { emoji: wave.id.clone() }, Code::NotAllowed)
+        .await;
+    alice.ok(Req::RemoveEmoji { emoji: wave.id.clone() }).await;
+    match next_event(&mut live).await.event {
+        EventKind::EmojiChanged { emoji } => assert!(emoji.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(bob.download(&wave.file).await, Err(Code::NotFound));
+    assert!(
+        match bob.ok(Req::Info).await {
+            Res::Info { server } => server.features.contains(&"emoji".to_string())
+                && server.features.contains(&"search".to_string()),
+            other => panic!("{other:?}"),
+        },
+    );
+}
