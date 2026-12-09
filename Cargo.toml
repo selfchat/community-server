@@ -14,14 +14,14 @@ repository = "https://github.com/selfchat/community-server"
 selfchat-proto = { git = "https://github.com/selfchat/proto", tag = "v0.36.0" }
 
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 iroh = "1.4"
 iroh-mainline-address-lookup = "0.6"
 iroh-mdns-address-lookup = "0.6"
-qrcode = { version = "0.14", default-features = false }
-rand = "0.8"
+qrcode = { version = "0.15", default-features = false }
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SQLite by default, PostgreSQL for large communities, through one pool.
