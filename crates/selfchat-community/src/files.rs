@@ -94,6 +94,13 @@ impl Files {
         }
     }
 
+    /// Deletes a kept file's bytes.
+    pub async fn remove(&self, id: &str) {
+        if let Some(path) = self.path(id) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+
     /// Sends a whole file's bytes on the stream.
     pub async fn send(&self, id: &str, size: u64, send: &mut SendStream) -> Result<()> {
         let Some(path) = self.path(id) else {

@@ -16,7 +16,9 @@ use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 
 use crate::access::{self, need, require, At};
 
+mod emoji;
 mod roles;
+mod search;
 use crate::db::{meta, Db};
 use crate::now;
 pub use roles::Online;
@@ -737,6 +739,7 @@ impl Db {
             latest,
             // Who's in voice is filled in by whoever knows (`serve`).
             voice: Vec::new(),
+            emoji: emoji::emoji_in(conn, community).await?,
         })
     }
 
@@ -1772,6 +1775,10 @@ impl Db {
 
     /// A file in a message, for someone in its community.
     pub async fn file_for(&self, id: &str, by: &str) -> Outcome<CommunityFile> {
+        // An emoji's picture belongs to the whole community, not a channel.
+        if let Some(file) = self.emoji_file_for(id, by).await? {
+            return Ok(file);
+        }
         let row: Option<OwnedFileRow> = sqlx::query_as(sql(format!(
             "SELECT {FILE_COLUMNS}, community, message, uploader FROM files WHERE id = $1"
         )))
@@ -1820,13 +1827,14 @@ impl Db {
         Ok(ids.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Whether a file is still kept (in a message, or waiting for one).
+    /// Whether a file is still kept (in a message, waiting for one, or an
+    /// emoji's picture).
     pub async fn file_exists(&self, id: &str) -> Outcome<bool> {
         let row: Option<(String,)> = sqlx::query_as("SELECT id FROM files WHERE id = $1")
             .bind(id)
             .fetch_optional(self.pool())
             .await?;
-        Ok(row.is_some())
+        Ok(row.is_some() || self.is_emoji_file(id).await?)
     }
 
     async fn message(&self, id: &str) -> Outcome<Message> {

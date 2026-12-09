@@ -36,6 +36,8 @@ const FEATURES: &[&str] = &[
     "profiles",
     "roles",
     "reports",
+    "search",
+    "emoji",
 ];
 
 /// Everything connections share.
@@ -171,6 +173,15 @@ async fn stream(
                 Err(fail) => refusal(fail),
             }
         }
+        Some(Req::AddEmoji {
+            community,
+            name,
+            mime,
+            size,
+        }) => match add_emoji(&mut recv, &community, &name, &mime, size, server, session).await {
+            Ok(emoji) => Res::Emoji { emoji },
+            Err(fail) => refusal(fail),
+        },
         Some(req) => match answer(req, server, session).await {
             Ok(res) => res,
             Err(fail) => refusal(fail),
@@ -251,6 +262,40 @@ async fn receive(
         Ok(file) => {
             server.files.keep(&id).await?;
             Ok(file)
+        }
+        Err(fail) => {
+            server.files.discard(&id).await;
+            Err(fail)
+        }
+    }
+}
+
+/// A new emoji: checked, its picture read from the stream, then kept.
+async fn add_emoji(
+    recv: &mut RecvStream,
+    community: &str,
+    name: &str,
+    mime: &str,
+    size: u64,
+    server: &Server,
+    session: &Session,
+) -> Result<selfchat_proto::community::CommunityEmoji, Fail> {
+    let me = signed_in(session)?;
+    limit(server, me, Action::Message)?;
+    server.db.check_emoji(community, me, name, mime, size).await?;
+    let id = crate::store::new_id();
+    if let Err(e) = server.files.receive(&id, recv, size).await {
+        tracing::debug!(error = %e, "an emoji's picture didn't finish");
+        return Err(Fail::Refused(
+            Code::Invalid,
+            "The picture didn't finish uploading. Try again.".into(),
+        ));
+    }
+    match server.db.add_emoji(community, me, &id, name, mime, size).await {
+        Ok((emoji, event)) => {
+            server.files.keep(&id).await?;
+            server.publish(vec![event]);
+            Ok(emoji)
         }
         Err(fail) => {
             server.files.discard(&id).await;
@@ -846,6 +891,34 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             Res::Ok
         }
         // Handled in `stream`.
+        Req::Search { community, query } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Search)?;
+            let (messages, more) = db.search(&community, me, &query).await?;
+            Res::Messages { messages, more }
+        }
+        Req::RenameEmoji { emoji, name } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Message)?;
+            let (emoji, event) = db.rename_emoji(&emoji, me, &name).await?;
+            server.publish(vec![event]);
+            Res::Emoji { emoji }
+        }
+        Req::RemoveEmoji { emoji } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Message)?;
+            let (file, event) = db.remove_emoji(&emoji, me).await?;
+            server.files.remove(&file).await;
+            server.publish(vec![event]);
+            Res::Ok
+        }
+        // Handled in `stream`, like an upload.
+        Req::AddEmoji { .. } => {
+            return Err(Fail::Refused(
+                Code::Invalid,
+                "Send that on a stream of its own.".into(),
+            ))
+        }
         Req::Subscribe { .. } => error(Code::Invalid, "Subscribe on its own stream."),
     })
 }
@@ -1117,6 +1190,8 @@ enum Action {
     Profile,
     /// Reporting messages and people.
     Report,
+    /// Searching messages.
+    Search,
 }
 
 impl Action {
@@ -1129,6 +1204,7 @@ impl Action {
             Action::Voice => 60,
             Action::Profile => 20,
             Action::Report => 10,
+            Action::Search => 60,
         }
     }
 }
