@@ -41,7 +41,7 @@ fn clean_permissions(list: &[Permission]) -> Vec<Permission> {
 
 /// Refuses if `wanted` gives anything `mine` doesn't have: nobody hands out
 /// more than they can do themselves.
-fn only_mine(wanted: &[Permission], mine: &BTreeSet<Permission>) -> Outcome<()> {
+pub(super) fn only_mine(wanted: &[Permission], mine: &BTreeSet<Permission>) -> Outcome<()> {
     if wanted.iter().all(|p| mine.contains(p)) {
         Ok(())
     } else {
@@ -53,7 +53,7 @@ fn only_mine(wanted: &[Permission], mine: &BTreeSet<Permission>) -> Outcome<()> 
 }
 
 /// A role, refusing if it isn't in the community.
-fn role_of<'a>(me: &'a Access, role: &str) -> Outcome<&'a CommunityRole> {
+pub(super) fn role_of<'a>(me: &'a Access, role: &str) -> Outcome<&'a CommunityRole> {
     match me.all.iter().find(|r| r.id == role) {
         Some(r) => Ok(r),
         None => refuse(Code::NotFound, "There's no such role."),
@@ -61,7 +61,7 @@ fn role_of<'a>(me: &'a Access, role: &str) -> Outcome<&'a CommunityRole> {
 }
 
 /// Refuses unless the role is below `me` (everyone always is).
-fn below(me: &Access, role: &CommunityRole) -> Outcome<()> {
+pub(super) fn below(me: &Access, role: &CommunityRole) -> Outcome<()> {
     if role.id == EVERYONE || role.position < me.rank() {
         Ok(())
     } else {
@@ -790,7 +790,7 @@ impl Db {
 }
 
 /// A channel as it is now.
-async fn channel_in(conn: &mut AnyConnection, channel: &str) -> Outcome<Channel> {
+pub(super) async fn channel_in(conn: &mut AnyConnection, channel: &str) -> Outcome<Channel> {
     let row: ChannelRow = sqlx::query_as(sql(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channels WHERE id = $1"
     )))
@@ -1005,6 +1005,118 @@ mod tests {
             refused(db.delete_role(&community, EVERYONE, OWNER, NOBODY).await),
             Code::Invalid
         );
+    }
+
+    #[tokio::test]
+    async fn channel_limits_and_private_creation() {
+        use selfchat_proto::community::ChannelKind;
+        let (_dir, db, community, channel) = setup().await;
+        let (role, _) = db
+            .create_role(&community, OWNER, "Readers", None, &[])
+            .await
+            .unwrap();
+        db.set_member_roles(
+            &community,
+            OWNER,
+            "carol",
+            std::slice::from_ref(&role.id),
+            NOBODY,
+        )
+        .await
+        .unwrap();
+        let (category, _) = db
+            .create_category(&community, OWNER, "Books")
+            .await
+            .unwrap();
+        let (private, _) = db
+            .create_channel_with_roles(
+                &community,
+                OWNER,
+                "reading",
+                ChannelKind::Text,
+                Some(&category.id),
+                Some(&[role.id]),
+            )
+            .await
+            .unwrap();
+        assert!(!private.follows_category);
+        assert!(db
+            .send(&private.id, "bob", "Hello", "b", None, &[], &[])
+            .await
+            .is_err());
+        db.send(&private.id, "carol", "Hello", "c", None, &[], &[])
+            .await
+            .unwrap();
+        assert!(db
+            .set_channel_limit(&channel, "bob", ChannelKind::Text, 10)
+            .await
+            .is_err());
+        assert!(db
+            .set_channel_limit(&channel, OWNER, ChannelKind::Voice, 96)
+            .await
+            .is_err());
+        db.set_channel_limit(&channel, OWNER, ChannelKind::Text, 30)
+            .await
+            .unwrap();
+        db.send(&channel, "bob", "First", "first", None, &[], &[])
+            .await
+            .unwrap();
+        assert!(db
+            .send(&channel, "bob", "First", "first", None, &[], &[])
+            .await
+            .unwrap()
+            .1
+            .is_none());
+        assert_eq!(
+            refused(
+                db.send(&channel, "bob", "Second", "second", None, &[], &[])
+                    .await
+            ),
+            Code::TooMany
+        );
+        db.send(&channel, "carol", "Hello", "third", None, &[], &[])
+            .await
+            .unwrap();
+        let (voice, _) = db
+            .create_channel(
+                &community,
+                OWNER,
+                "Lounge",
+                ChannelKind::Voice,
+                Some(&category.id),
+            )
+            .await
+            .unwrap();
+        assert!(db
+            .set_channel_limit(&voice.id, OWNER, ChannelKind::Voice, 511)
+            .await
+            .is_err());
+        assert_eq!(
+            db.set_channel_limit(&voice.id, OWNER, ChannelKind::Voice, 128)
+                .await
+                .unwrap()
+                .0
+                .voice_kbps,
+            Some(128)
+        );
+        assert!(db
+            .delete_category_with_channels(
+                &category.id,
+                OWNER,
+                Some(std::slice::from_ref(&private.id))
+            )
+            .await
+            .is_err());
+        assert!(db.channel_community(&private.id).await.is_ok());
+        db.delete_category_with_channels(
+            &category.id,
+            OWNER,
+            Some(&[private.id.clone(), voice.id.clone()]),
+        )
+        .await
+        .unwrap();
+        assert!(db.channel_community(&private.id).await.is_err());
+        assert!(db.channel_community(&voice.id).await.is_err());
     }
 
     #[tokio::test]

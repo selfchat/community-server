@@ -984,6 +984,16 @@ async fn next_voice(recv: &mut RecvStream) -> EventKind {
     }
 }
 
+/// The next word on who's talking, skipping the rest.
+async fn next_talking(recv: &mut RecvStream) -> (String, Vec<String>) {
+    loop {
+        let event: LiveEvent = read(recv).await;
+        if let EventKind::VoiceTalking { channel, talking } = event.event {
+            return (channel, talking);
+        }
+    }
+}
+
 impl App {
     async fn join_voice(&self, channel: &str) -> (VoiceMember, Vec<VoiceMember>) {
         match self
@@ -1106,6 +1116,12 @@ async fn voice_channels_pass_voice_on_to_the_others() {
     // Alice speaks: Bob hears her, by her number; Carol, outside, hears nothing.
     alice.speak(1);
     assert_eq!(bob.hears().await, (a.id, 1));
+    // Carol sees who's talking all the same, and when they stop.
+    assert_eq!(
+        next_talking(&mut watch).await,
+        (lounge.clone(), vec![alice.id()])
+    );
+    assert_eq!(next_talking(&mut watch).await, (lounge.clone(), vec![]));
     carol.hears_nothing().await;
     alice.hears_nothing().await;
     bob.speak(2);
@@ -1371,9 +1387,31 @@ async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
     let bob = App::new(&server).await;
     join(&bob, &code).await;
     let general = general(&community);
+    let lounge = match alice
+        .ok(Req::CreateChannel {
+            community: id.clone(),
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            category: None,
+        })
+        .await
+    {
+        Res::Channel { channel } => channel.id,
+        other => panic!("{other:?}"),
+    };
     let mut watch = bob.subscribe(0).await;
 
-    // Alice hides general from everyone but herself (the owner).
+    // Alice hides both channels from everyone but herself (the owner).
+    alice
+        .ok(Req::SetOverride {
+            place: lounge.clone(),
+            who: OverrideTarget::Role {
+                id: EVERYONE.into(),
+            },
+            allow: vec![],
+            deny: vec![Permission::ViewChannel],
+        })
+        .await;
     alice
         .ok(Req::SetOverride {
             place: general.clone(),
@@ -1387,10 +1425,7 @@ async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
     // To Bob it's as good as deleted.
     loop {
         match next_event(&mut watch).await.event {
-            EventKind::ChannelDeleted { channel } => {
-                assert_eq!(channel, general);
-                break;
-            }
+            EventKind::ChannelDeleted { channel } if channel == general => break,
             EventKind::ChannelUpdated { channel } => {
                 assert_ne!(channel.id, general, "not shown to Bob")
             }
@@ -1398,6 +1433,14 @@ async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
         }
     }
     send(&alice, &general, "just us", "n1").await;
+    // Nor does he learn who's in the hidden voice channel, or talking there.
+    let mut own = alice.subscribe(0).await;
+    alice.join_voice(&lounge).await;
+    alice.speak(1);
+    assert_eq!(
+        next_talking(&mut own).await,
+        (lounge.clone(), vec![alice.id()])
+    );
     // Reports only reach people who may see them, so a report is the next
     // thing Bob could see; Bob reporting Alice shows him nothing.
     alice
