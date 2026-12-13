@@ -282,7 +282,10 @@ async fn add_emoji(
 ) -> Result<selfchat_proto::community::CommunityEmoji, Fail> {
     let me = signed_in(session)?;
     limit(server, me, Action::Message)?;
-    server.db.check_emoji(community, me, name, mime, size).await?;
+    server
+        .db
+        .check_emoji(community, me, name, mime, size)
+        .await?;
     let id = crate::store::new_id();
     if let Err(e) = server.files.receive(&id, recv, size).await {
         tracing::debug!(error = %e, "an emoji's picture didn't finish");
@@ -291,7 +294,11 @@ async fn add_emoji(
             "The picture didn't finish uploading. Try again.".into(),
         ));
     }
-    match server.db.add_emoji(community, me, &id, name, mime, size).await {
+    match server
+        .db
+        .add_emoji(community, me, &id, name, mime, size)
+        .await
+    {
         Ok((emoji, event)) => {
             server.files.keep(&id).await?;
             server.publish(vec![event]);
@@ -482,6 +489,50 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             hub.publish_all(events);
             Res::Channel { channel }
         }
+        Req::CreatePrivateChannel {
+            community,
+            name,
+            kind,
+            category,
+            roles,
+        } => {
+            let (channel, events) = db
+                .create_channel_with_roles(
+                    &community,
+                    signed_in(session)?,
+                    &name,
+                    kind,
+                    category.as_deref(),
+                    Some(&roles),
+                )
+                .await?;
+            hub.publish_all(events);
+            Res::Channel { channel }
+        }
+        Req::SetSlowMode { channel, seconds } => {
+            let (channel, event) = db
+                .set_channel_limit(
+                    &channel,
+                    signed_in(session)?,
+                    selfchat_proto::community::ChannelKind::Text,
+                    seconds,
+                )
+                .await?;
+            hub.publish(event);
+            Res::Channel { channel }
+        }
+        Req::SetVoiceQuality { channel, kbps } => {
+            let (channel, event) = db
+                .set_channel_limit(
+                    &channel,
+                    signed_in(session)?,
+                    selfchat_proto::community::ChannelKind::Voice,
+                    kbps,
+                )
+                .await?;
+            hub.publish(event);
+            Res::Channel { channel }
+        }
         Req::UpdateChannel {
             channel,
             name,
@@ -517,6 +568,13 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 .await?;
             hub.publish(event);
             Res::Category { category }
+        }
+        Req::DeleteCategoryWithChannels { category, channels } => {
+            server.publish(
+                db.delete_category_with_channels(&category, signed_in(session)?, Some(&channels))
+                    .await?,
+            );
+            Res::Ok
         }
         Req::DeleteCategory { category } => {
             hub.publish_all(db.delete_category(&category, signed_in(session)?).await?);

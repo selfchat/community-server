@@ -202,8 +202,36 @@ async fn member_in(conn: &mut AnyConnection, community: &str, identity: &str) ->
     }
 }
 
-/// For changing or deleting a channel, inside a transaction: you may
-/// manage channels there, and the channel is still there.
+async fn delete_channel_in(
+    conn: &mut AnyConnection,
+    community: &str,
+    channel: &str,
+) -> Outcome<LiveEvent> {
+    sqlx::query(
+        "DELETE FROM reactions WHERE message IN (SELECT id FROM messages WHERE channel = $1)",
+    )
+    .bind(channel)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM messages WHERE channel = $1")
+        .bind(channel)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM channels WHERE id = $1")
+        .bind(channel)
+        .execute(&mut *conn)
+        .await?;
+    record(
+        conn,
+        community,
+        EventKind::ChannelDeleted {
+            channel: channel.into(),
+        },
+    )
+    .await
+}
+
+/// Check the channel still exists and the caller may manage it.
 async fn channel_manager_in(
     conn: &mut AnyConnection,
     community: &str,
@@ -358,9 +386,11 @@ type ChannelRow = (
     i64,
     String,
     Option<i64>,
+    Option<i64>,
+    Option<i64>,
 );
 const CHANNEL_COLUMNS: &str =
-    "id, community, name, kind, topic, category, position, follows_category, overrides, voice_limit";
+    "id, community, name, kind, topic, category, position, follows_category, overrides, voice_limit, slow_mode_seconds, voice_kbps";
 
 fn channel_from(row: &ChannelRow) -> Channel {
     Channel {
@@ -372,6 +402,8 @@ fn channel_from(row: &ChannelRow) -> Channel {
         category: row.5.clone(),
         follows_category: row.7 != 0,
         overrides: access::overrides_from(&row.8),
+        slow_mode_seconds: row.10.map(|n| n as u32),
+        voice_kbps: row.11.map(|n| n as u32),
         voice_limit: row.9.filter(|n| *n > 0).map(|n| n as u32),
     }
 }
@@ -1163,11 +1195,24 @@ impl Db {
         kind: ChannelKind,
         category: Option<&str>,
     ) -> Outcome<(Channel, Vec<LiveEvent>)> {
+        self.create_channel_with_roles(community, by, name, kind, category, None)
+            .await
+    }
+
+    pub async fn create_channel_with_roles(
+        &self,
+        community: &str,
+        by: &str,
+        name: &str,
+        kind: ChannelKind,
+        category: Option<&str>,
+        private_roles: Option<&[String]>,
+    ) -> Outcome<(Channel, Vec<LiveEvent>)> {
         let name = clean_name(name, "channel")?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
-        require(
+        let (me, here) = require(
             conn,
             community,
             by,
@@ -1201,6 +1246,35 @@ impl Db {
             .fetch_one(&mut *conn)
             .await?,
         };
+        let mut overrides = Vec::new();
+        if let Some(ids) = private_roles {
+            use selfchat_proto::community::{OverrideTarget, PermissionOverride, EVERYONE};
+            roles::only_mine(&[Permission::ViewChannel], &here)?;
+            if ids.is_empty() || ids.len() > me.all.len() {
+                return refuse(Code::Invalid, "Choose roles for this private channel.");
+            }
+            overrides.push(PermissionOverride {
+                who: OverrideTarget::Role {
+                    id: EVERYONE.into(),
+                },
+                allow: vec![],
+                deny: vec![Permission::ViewChannel],
+            });
+            for (index, id) in ids.iter().enumerate() {
+                if id == EVERYONE || ids[..index].contains(id) {
+                    return refuse(
+                        Code::Invalid,
+                        "Choose each role once and leave out everyone.",
+                    );
+                }
+                roles::below(&me, roles::role_of(&me, id)?)?;
+                overrides.push(PermissionOverride {
+                    who: OverrideTarget::Role { id: id.clone() },
+                    allow: vec![Permission::ViewChannel],
+                    deny: vec![],
+                });
+            }
+        }
         let channel = Channel {
             id: new_id(),
             community: community.into(),
@@ -1208,17 +1282,21 @@ impl Db {
             kind,
             topic: String::new(),
             category: category.map(String::from),
-            follows_category: true,
-            overrides: vec![],
+            follows_category: private_roles.is_none(),
+            overrides,
+            slow_mode_seconds: None,
+            voice_kbps: None,
             voice_limit: None,
         };
-        sqlx::query("INSERT INTO channels (id, community, name, kind, topic, category, position) VALUES ($1, $2, $3, $4, '', $5, $6)")
+        sqlx::query("INSERT INTO channels (id, community, name, kind, topic, category, position, follows_category, overrides) VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8)")
             .bind(&channel.id)
             .bind(community)
             .bind(&channel.name)
             .bind(kind_text(kind))
             .bind(category)
             .bind(next.unwrap_or(0))
+            .bind(i64::from(channel.follows_category))
+            .bind(serde_json::to_string(&channel.overrides)?)
             .execute(&mut *conn)
             .await?;
         let created = record(
@@ -1299,34 +1377,58 @@ impl Db {
         Ok((updated, event))
     }
 
+    pub async fn set_channel_limit(
+        &self,
+        channel: &str,
+        by: &str,
+        kind: ChannelKind,
+        value: u32,
+    ) -> Outcome<(Channel, LiveEvent)> {
+        let community = self.channel_community(channel).await?;
+        let mut tx = self.pool().begin().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        channel_manager_in(conn, &community, channel, by, "change").await?;
+        if roles::channel_in(conn, channel).await?.kind != kind {
+            return refuse(
+                Code::Invalid,
+                "That setting belongs to a different kind of channel.",
+            );
+        }
+        let query = match kind {
+            ChannelKind::Voice if value == 0 || (6..=510).contains(&value) => {
+                "UPDATE channels SET voice_kbps = $1 WHERE id = $2"
+            }
+            ChannelKind::Text if value <= 21600 => {
+                "UPDATE channels SET slow_mode_seconds = $1 WHERE id = $2"
+            }
+            _ => return refuse(Code::Invalid, "Choose a supported channel setting."),
+        };
+        sqlx::query(query)
+            .bind((value > 0).then_some(i64::from(value)))
+            .bind(channel)
+            .execute(&mut *conn)
+            .await?;
+        let updated = roles::channel_in(conn, channel).await?;
+        let event = record(
+            conn,
+            &community,
+            EventKind::ChannelUpdated {
+                channel: updated.clone(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok((updated, event))
+    }
+
     pub async fn delete_channel(&self, channel: &str, by: &str) -> Outcome<Vec<LiveEvent>> {
         let community = self.channel_community(channel).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         channel_manager_in(conn, &community, channel, by, "delete").await?;
-        sqlx::query(
-            "DELETE FROM reactions WHERE message IN (SELECT id FROM messages WHERE channel = $1)",
-        )
-        .bind(channel)
-        .execute(&mut *conn)
-        .await?;
-        sqlx::query("DELETE FROM messages WHERE channel = $1")
-            .bind(channel)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM channels WHERE id = $1")
-            .bind(channel)
-            .execute(&mut *conn)
-            .await?;
-        let deleted = record(
-            conn,
-            &community,
-            EventKind::ChannelDeleted {
-                channel: channel.into(),
-            },
-        )
-        .await?;
+        let deleted = delete_channel_in(conn, &community, channel).await?;
         let layout = layout_in(conn, &community).await?;
         let moved = record(conn, &community, EventKind::LayoutChanged { layout }).await?;
         tx.commit().await?;
@@ -1452,6 +1554,15 @@ impl Db {
     /// Deletes a category; its channels move to the end of those above
     /// every category.
     pub async fn delete_category(&self, category: &str, by: &str) -> Outcome<Vec<LiveEvent>> {
+        self.delete_category_with_channels(category, by, None).await
+    }
+
+    pub async fn delete_category_with_channels(
+        &self,
+        category: &str,
+        by: &str,
+        expected: Option<&[String]>,
+    ) -> Outcome<Vec<LiveEvent>> {
         let community = self.category_community(category).await?;
         let mut tx = self.pool().begin().await?;
         let conn = tx.acquire().await?;
@@ -1483,12 +1594,28 @@ impl Db {
                 .bind(category)
                 .fetch_all(&mut *conn)
                 .await?;
-        for (i, (id,)) in moving.iter().enumerate() {
-            sqlx::query("UPDATE channels SET category = NULL, position = $1 WHERE id = $2")
-                .bind(next.unwrap_or(0) + i as i64)
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
+        let mut events = Vec::new();
+        if let Some(ids) = expected {
+            if ids.len() != moving.len() || moving.iter().any(|(id,)| !ids.contains(id)) {
+                return refuse(
+                    Code::Invalid,
+                    "The channels changed. Review them before deleting the category.",
+                );
+            }
+            for (id,) in &moving {
+                channel_manager_in(conn, &community, id, by, "delete").await?;
+            }
+            for (id,) in &moving {
+                events.push(delete_channel_in(conn, &community, id).await?);
+            }
+        } else {
+            for (i, (id,)) in moving.iter().enumerate() {
+                sqlx::query("UPDATE channels SET category = NULL, position = $1 WHERE id = $2")
+                    .bind(next.unwrap_or(0) + i as i64)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
         }
         sqlx::query("DELETE FROM categories WHERE id = $1")
             .bind(category)
@@ -1505,7 +1632,8 @@ impl Db {
         let layout = layout_in(conn, &community).await?;
         let moved = record(conn, &community, EventKind::LayoutChanged { layout }).await?;
         tx.commit().await?;
-        Ok(vec![deleted, moved])
+        events.extend([deleted, moved]);
+        Ok(events)
     }
 
     /// Puts every channel and category in the order `layout` gives, in one
@@ -1920,6 +2048,30 @@ impl Db {
         if let Some((id,)) = already {
             tx.rollback().await?;
             return Ok((self.message(&id).await?, None));
+        }
+        // Retry of an accepted nonce was handled above. Serialize the rate
+        // check with the insert so two simultaneous posts cannot slip through.
+        if !allowed.contains(&Permission::ManageMessages) {
+            let (seconds,): (Option<i64>,) =
+                sqlx::query_as("SELECT slow_mode_seconds FROM channels WHERE id = $1")
+                    .bind(channel)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if let Some(seconds) = seconds {
+                let (last,): (Option<i64>,) = sqlx::query_as(
+                    "SELECT MAX(sent_at) FROM messages WHERE channel = $1 AND author = $2",
+                )
+                .bind(channel)
+                .bind(by)
+                .fetch_one(&mut *conn)
+                .await?;
+                if last.is_some_and(|at| now_ms() - at < seconds * 1000) {
+                    return refuse(
+                        Code::TooMany,
+                        "Slow mode is on. Wait before sending another message.",
+                    );
+                }
+            }
         }
         if let Some(reply_to) = reply_to {
             let found: Option<(String,)> =
