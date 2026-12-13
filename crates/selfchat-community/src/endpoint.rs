@@ -139,7 +139,11 @@ impl CommunityEndpoint {
             .unwrap_or(cfg.port);
         tracing::info!(server_id = %id, udp_port = port, "community server reachable over iroh");
 
-        let mut tasks = vec![tokio::spawn(accept_loop(endpoint.clone(), server))];
+        let voices = server.clone();
+        let mut tasks = vec![
+            tokio::spawn(accept_loop(endpoint.clone(), server)),
+            tokio::spawn(async move { voices.tell_who_is_talking().await }),
+        ];
         // Keep the current relay in meta, so owner links (and later invite
         // links) name it and the app's first connection is quick.
         if cfg.relays {

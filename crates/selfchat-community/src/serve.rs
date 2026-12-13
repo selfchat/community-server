@@ -18,7 +18,7 @@ use crate::endpoint::id_string;
 use crate::files::Files;
 use crate::hub::Hub;
 use crate::store::{now_ms, Fail, Outcome};
-use crate::voice::{Joining, Voice};
+use crate::voice::{Joining, Voice, TALKING_EVERY};
 
 /// How long a request may take to arrive.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,6 +73,18 @@ impl Server {
         let gone = self.voice.after(&events);
         self.hub.publish_all(events);
         self.hub.publish_all(gone);
+    }
+
+    /// Tells subscribers who's talking in the voice channels they can see,
+    /// for as long as the server runs.
+    pub async fn tell_who_is_talking(&self) {
+        let mut tick = tokio::time::interval(TALKING_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.hub
+                .publish_all(self.voice.talking(std::time::Instant::now()));
+        }
     }
 
     pub fn info() -> ServerInfo {
@@ -1189,7 +1201,8 @@ impl Sight {
             | EventKind::MessagePinned { message } => Some(message.channel.as_str()),
             EventKind::MessageDeleted { channel, .. }
             | EventKind::Reaction { channel, .. }
-            | EventKind::Typing { channel, .. } => Some(channel.as_str()),
+            | EventKind::Typing { channel, .. }
+            | EventKind::VoiceTalking { channel, .. } => Some(channel.as_str()),
             EventKind::VoiceLeft { channel, .. } if self.was.contains(channel) => None,
             EventKind::VoiceLeft { channel, .. } => Some(channel.as_str()),
             EventKind::VoiceJoined { member, .. } | EventKind::VoiceUpdated { member, .. } => {

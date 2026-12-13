@@ -13,6 +13,9 @@
 //! it's clearly louder, so voices don't flicker in and out. However many
 //! people are in a channel, each listener gets at most that many voices.
 //!
+//! Everyone who can see a voice channel is told who's talking in it
+//! ([`Voice::talking`]), in it or not.
+//!
 //! Nobody with their sound off is sent anything, and nothing from someone
 //! whose microphone is off (by themselves or by a moderator) is passed on.
 //! Nothing here is kept: a voice channel empties when the server restarts,
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use selfchat_proto::call::AudioPacket;
-use selfchat_proto::community::limits::VOICES_AT_ONCE;
+use selfchat_proto::community::limits::{TALKING_REPEAT_MS, VOICES_AT_ONCE};
 use selfchat_proto::community::{
     CommunityErrorCode as Code, EventKind, LiveEvent, VoiceAudio, VoiceMember, VoiceSend, SILENT,
 };
@@ -40,6 +43,8 @@ const HOLD: Duration = Duration::from_millis(500);
 const LOUDER_BY: u8 = 6;
 /// How loud a packet from an older app, which doesn't say, counts as.
 const UNKNOWN_LEVEL: u8 = 30;
+/// How often to look for changes in who's talking.
+pub const TALKING_EVERY: Duration = Duration::from_millis(250);
 
 /// One connection in a voice channel.
 struct Seat {
@@ -55,12 +60,22 @@ struct Rooms {
     seats: HashMap<usize, Seat>,
     /// The seats whose voices are passed on, by channel.
     speakers: HashMap<String, Vec<usize>>,
+    /// Who subscribers were last told is talking, by channel, while
+    /// anyone is.
+    told: HashMap<String, Told>,
     /// People a moderator turned the microphone off for, by community: it
     /// stays off when they leave and join again, until a moderator turns
     /// it on.
     silenced: HashSet<(String, String)>,
     /// The next number to give someone joining.
     next: u32,
+}
+
+struct Told {
+    community: String,
+    /// Identities, sorted.
+    talking: Vec<String>,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -86,6 +101,16 @@ fn left(seat: &Seat, by: Option<&str>) -> LiveEvent {
             channel: seat.member.channel.clone(),
             identity: seat.member.identity.clone(),
             by: by.map(String::from),
+        },
+    )
+}
+
+fn talking_event(community: &str, channel: &str, talking: Vec<String>) -> LiveEvent {
+    event(
+        community,
+        EventKind::VoiceTalking {
+            channel: channel.into(),
+            talking,
         },
     )
 }
@@ -338,6 +363,59 @@ impl Voice {
             .collect();
         list.sort_by_key(|m| m.id);
         list
+    }
+
+    /// Who's talking, for each voice channel where that changed since the
+    /// last call, or where it's time to repeat it.
+    pub fn talking(&self, now: Instant) -> Vec<LiveEvent> {
+        let mut rooms = self.rooms.lock().expect("not poisoned");
+        let Rooms {
+            seats,
+            speakers,
+            told,
+            ..
+        } = &mut *rooms;
+        let mut current: HashMap<&str, (&str, Vec<String>)> = HashMap::new();
+        for (channel, keys) in speakers.iter() {
+            let here = keys.iter().filter_map(|k| seats.get(k)).filter(|s| {
+                s.member.channel == *channel
+                    && !s.member.muted
+                    && !s.member.muted_by_moderator
+                    && s.speaking.lately(now)
+            });
+            for seat in here {
+                let entry = current.entry(channel).or_insert((&seat.community, vec![]));
+                entry.1.push(seat.member.identity.clone());
+            }
+        }
+        let mut out = Vec::new();
+        told.retain(|channel, t| {
+            let talking = current.contains_key(channel.as_str());
+            if !talking {
+                out.push(talking_event(&t.community, channel, vec![]));
+            }
+            talking
+        });
+        for (channel, (community, mut talking)) in current {
+            talking.sort();
+            let same = told.get(channel).is_some_and(|t| {
+                t.talking == talking
+                    && now.duration_since(t.at) < Duration::from_millis(TALKING_REPEAT_MS)
+            });
+            if same {
+                continue;
+            }
+            out.push(talking_event(community, channel, talking.clone()));
+            told.insert(
+                channel.into(),
+                Told {
+                    community: community.into(),
+                    talking,
+                    at: now,
+                },
+            );
+        }
+        out
     }
 
     /// Everyone taken out of voice by a change: a deleted voice channel
