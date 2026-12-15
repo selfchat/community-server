@@ -118,6 +118,18 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
             }
         })
     };
+    let screens = {
+        let (server, conn) = (server.clone(), conn.clone());
+        tokio::spawn(async move {
+            while let Ok(mut recv) = conn.accept_uni().await {
+                let read = recv.read_to_end(selfchat_proto::community_screen::MAX_SCREEN);
+                if let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(750), read).await
+                {
+                    server.voice.screen(&conn, frame);
+                }
+            }
+        })
+    };
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (server, session) = (server.clone(), session.clone());
         tokio::spawn(async move {
@@ -126,6 +138,7 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
             }
         });
     }
+    screens.abort();
     voice.abort();
     if let Some(left) = server.voice.leave(&conn) {
         server.hub.publish(left);

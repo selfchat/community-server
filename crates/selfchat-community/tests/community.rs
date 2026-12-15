@@ -1630,3 +1630,113 @@ async fn community_emoji_are_added_shared_downloaded_and_removed() {
         },
     );
 }
+
+#[tokio::test]
+async fn screens_and_games_stay_in_the_voice_channel() {
+    use selfchat_proto::call::{VideoFrame, VideoTrack};
+    use selfchat_proto::community_screen::{GameActivity, Presence, Screen};
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let code = invite_code(&alice, &community.summary.id, None).await;
+    let bob = App::new(&server).await;
+    let carol = App::new(&server).await;
+    join(&bob, &code).await;
+    join(&carol, &code).await;
+    let mut channels = Vec::new();
+    for name in ["Games", "Lounge"] {
+        let Res::Channel { channel } = alice
+            .ok(Req::CreateChannel {
+                community: community.summary.id.clone(),
+                name: name.into(),
+                kind: ChannelKind::Voice,
+                category: None,
+            })
+            .await
+        else {
+            panic!()
+        };
+        channels.push(channel.id);
+    }
+    let (a, _) = alice.join_voice(&channels[0]).await;
+    let (b, _) = bob.join_voice(&channels[0]).await;
+    let (c, _) = carol.join_voice(&channels[1]).await;
+    for (app, member) in [(&carol, &c), (&bob, &b), (&alice, &a)] {
+        let p = Presence {
+            seat: member.id,
+            channel: member.channel.clone(),
+            screen: member.id == a.id,
+            game: (member.id == a.id).then(|| GameActivity {
+                title: "Chess".into(),
+                details: String::new(),
+                join: "https://example.org/game".into(),
+                started: 42,
+            }),
+        };
+        app.conn.send_datagram(p.encode().unwrap().into()).unwrap();
+        let echo = tokio::time::timeout(WAIT, app.conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Presence::decode(&echo), Some(p));
+    }
+    let update = tokio::time::timeout(WAIT, bob.conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Presence::decode(&update).unwrap().game.unwrap().title,
+        "Chess"
+    );
+    let frame = VideoFrame {
+        track: VideoTrack::Screen,
+        keyframe: true,
+        seq: 1,
+        timestamp_us: 1,
+        width: 640,
+        height: 360,
+        codec: "vp8".into(),
+    }
+    .encode(&[1, 2, 3])
+    .unwrap();
+    let bytes = Screen {
+        seat: a.id,
+        channel: &a.channel,
+        frame: &frame,
+    }
+    .encode()
+    .unwrap();
+    let mut send = alice.conn.open_uni().await.unwrap();
+    send.write_all(&bytes).await.unwrap();
+    send.finish().unwrap();
+    let mut recv = tokio::time::timeout(WAIT, bob.conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recv.read_to_end(1024).await.unwrap(), bytes);
+
+    let sound = selfchat_proto::community_screen::GameAudio {
+        seat: a.id, channel: &a.channel, seq: 1, opus: &[1, 2],
+    }.encode().unwrap();
+    alice.conn.send_datagram(sound.clone().into()).unwrap();
+    let heard = tokio::time::timeout(WAIT, bob.conn.read_datagram()).await.unwrap().unwrap();
+    assert_eq!(heard.as_ref(), sound);
+    // A listener cannot send audio under the live person's seat.
+    bob.conn.send_datagram(sound.into()).unwrap();
+    alice.hears_nothing().await;
+
+    // A valid frame for another seat or for the wrong channel must be dropped.
+    for (seat, channel) in [(b.id, &a.channel), (a.id, &c.channel)] {
+        let packet = Screen { seat, channel, frame: &frame }.encode().unwrap();
+        let mut send = alice.conn.open_uni().await.unwrap();
+        send.write_all(&packet).await.unwrap();
+        send.finish().unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), bob.conn.accept_uni()).await.is_err());
+    carol.hears_nothing().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), carol.conn.accept_uni())
+            .await
+            .is_err()
+    );
+}
