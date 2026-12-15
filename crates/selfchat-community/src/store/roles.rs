@@ -172,7 +172,7 @@ impl Db {
         let name = clean_name(name, "role")?;
         let color = clean_color(color)?;
         let permissions = clean_permissions(permissions);
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, mine) = require(
@@ -230,7 +230,7 @@ impl Db {
     ) -> Outcome<(CommunityRole, Vec<LiveEvent>)> {
         let name = name.map(|n| clean_name(n, "role")).transpose()?;
         let color = color.map(|c| clean_color(Some(c))).transpose()?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, mine) = require(
@@ -304,7 +304,7 @@ impl Db {
         if role == EVERYONE {
             return refuse(Code::Invalid, "Everyone can't be deleted.");
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, _) = require(
@@ -343,7 +343,7 @@ impl Db {
         by: &str,
         order: &[String],
     ) -> Outcome<LiveEvent> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, _) = require(
@@ -395,7 +395,7 @@ impl Db {
         roles: &[String],
         online: Online<'_>,
     ) -> Outcome<LiveEvent> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, _) = require(
@@ -500,7 +500,7 @@ impl Db {
             At::Category(place)
         };
 
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         let (me, here) = require(
@@ -592,7 +592,7 @@ impl Db {
     /// or keep a copy of them as its own.
     pub async fn follow_category(&self, channel: &str, by: &str, on: bool) -> Outcome<LiveEvent> {
         let community = self.channel_community(channel).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -749,7 +749,7 @@ impl Db {
         let Some((community,)) = row else {
             return refuse(Code::NotFound, "There's no such report.");
         };
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
