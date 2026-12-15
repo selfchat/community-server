@@ -16,13 +16,14 @@
 //! Everyone who can see a voice channel is told who's talking in it
 //! ([`Voice::talking`]), in it or not.
 //!
-//! Nobody with their sound off is sent anything, and nothing from someone
+//! Nobody with their sound off is sent audio, and no voice from someone
 //! whose microphone is off (by themselves or by a moderator) is passed on.
 //! Nothing here is kept: a voice channel empties when the server restarts,
 //! and apps join again.
 
+use selfchat_proto::community_screen::{Presence, Screen};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
@@ -52,6 +53,9 @@ struct Seat {
     member: VoiceMember,
     conn: Connection,
     speaking: Speaking,
+    presence: Option<(Instant, bool)>,
+    video: Arc<tokio::sync::Semaphore>,
+    budget: (Instant, usize),
 }
 
 #[derive(Default)]
@@ -204,6 +208,9 @@ impl Voice {
                 member: you.clone(),
                 conn: conn.clone(),
                 speaking: Speaking::default(),
+                presence: None,
+                video: Arc::new(tokio::sync::Semaphore::new(4)),
+                budget: (Instant::now(), 0),
             },
         );
         events.push(event(
@@ -323,6 +330,7 @@ impl Voice {
         }
         let seat = rooms.seats.get_mut(&key).expect("found above");
         let gone = left(seat, Some(by));
+        seat.presence = None;
         seat.member.channel = channel.into();
         seat.speaking = Speaking::default();
         Ok(vec![
@@ -450,6 +458,32 @@ impl Voice {
     /// else in their voice channel who has sound on, if it's one of the
     /// loudest voices there.
     pub fn forward(&self, conn: &Connection, datagram: &[u8]) {
+        if let Some(p) = Presence::decode(datagram) {
+            let now = Instant::now();
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let Some(seat) = rooms.seats.get_mut(&conn.stable_id()) else {
+                return;
+            };
+            if seat.member.id != p.seat
+                || seat.member.channel != p.channel
+                || seat
+                    .presence
+                    .is_some_and(|(at, _)| now.duration_since(at) < Duration::from_millis(100))
+            {
+                return;
+            }
+            seat.presence = Some((now, p.screen));
+            let community = seat.community.clone();
+            let data = bytes::Bytes::copy_from_slice(datagram);
+            for other in rooms
+                .seats
+                .values()
+                .filter(|s| s.participates(&community, &p.channel))
+            {
+                let _ = other.conn.send_datagram(data.clone());
+            }
+            return;
+        }
         let (seq, level, opus) = if let Some(p) = VoiceSend::decode(datagram) {
             (p.seq, p.level, p.opus)
         } else if let Some(p) = AudioPacket::decode(datagram) {
@@ -489,6 +523,65 @@ impl Voice {
             // only; the next one comes 20 ms later.
             let _ = target.send_datagram(out.clone());
         }
+    }
+
+    /// Keep video behind voice and bound outstanding writes per viewer.
+    pub fn screen(&self, conn: &Connection, bytes: Vec<u8>) {
+        let Some(frame) = Screen::decode(&bytes) else {
+            return;
+        };
+        let mut rooms = self.rooms.lock().expect("not poisoned");
+        let Some(sender) = rooms.seats.get_mut(&conn.stable_id()) else {
+            return;
+        };
+        if sender.member.id != frame.seat
+            || sender.member.channel != frame.channel
+            || !sender
+                .presence
+                .is_some_and(|(at, live)| live && at.elapsed() < Duration::from_secs(6))
+        {
+            return;
+        }
+        if sender.budget.0.elapsed() >= Duration::from_secs(1) {
+            sender.budget = (Instant::now(), 0);
+        }
+        // At most 5 MiB per second, charging tiny frames at least 32 KiB.
+        sender.budget.1 = sender.budget.1.saturating_add(bytes.len().max(32768));
+        if sender.budget.1 > 5 * 1024 * 1024 {
+            return;
+        }
+        let community = sender.community.clone();
+        let channel = sender.member.channel.clone();
+        let data = bytes::Bytes::from(bytes);
+        for other in rooms.seats.values().filter(|s| {
+            s.conn.stable_id() != conn.stable_id() && s.participates(&community, &channel)
+        }) {
+            let Ok(permit) = other.video.clone().try_acquire_owned() else {
+                continue;
+            };
+            let target = other.conn.clone();
+            let data = data.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let send = async {
+                    let mut stream = target.open_uni().await.ok()?;
+                    let _ = stream.set_priority(-1);
+                    stream.write_all(&data).await.ok()?;
+                    stream.finish().ok()
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(500), send).await;
+            });
+        }
+    }
+}
+
+impl Seat {
+    fn participates(&self, community: &str, channel: &str) -> bool {
+        self.community == community
+            && self.member.channel == channel
+            && self
+                .presence
+                .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(6))
     }
 }
 
