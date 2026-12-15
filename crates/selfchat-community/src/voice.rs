@@ -21,7 +21,7 @@
 //! Nothing here is kept: a voice channel empties when the server restarts,
 //! and apps join again.
 
-use selfchat_proto::community_screen::{Presence, Screen};
+use selfchat_proto::community_screen::{GameAudio, Presence, Screen};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,6 +56,7 @@ struct Seat {
     presence: Option<(Instant, bool)>,
     video: Arc<tokio::sync::Semaphore>,
     budget: (Instant, usize),
+    sound_budget: (Instant, usize),
 }
 
 #[derive(Default)]
@@ -211,6 +212,7 @@ impl Voice {
                 presence: None,
                 video: Arc::new(tokio::sync::Semaphore::new(4)),
                 budget: (Instant::now(), 0),
+                sound_budget: (Instant::now(), 0),
             },
         );
         events.push(event(
@@ -458,6 +460,39 @@ impl Voice {
     /// else in their voice channel who has sound on, if it's one of the
     /// loudest voices there.
     pub fn forward(&self, conn: &Connection, datagram: &[u8]) {
+        if let Some(audio) = GameAudio::decode(datagram) {
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let Some(sender) = rooms.seats.get_mut(&conn.stable_id()) else {
+                return;
+            };
+            if sender.member.id != audio.seat
+                || sender.member.channel != audio.channel
+                || sender.member.muted_by_moderator
+                || !sender
+                    .presence
+                    .is_some_and(|(at, live)| live && at.elapsed() < Duration::from_secs(6))
+            {
+                return;
+            }
+            // 50 packets a second, with a little room for jitter.
+            if sender.sound_budget.0.elapsed() >= Duration::from_secs(1) {
+                sender.sound_budget = (Instant::now(), 0);
+            }
+            if sender.sound_budget.1 >= 60 {
+                return;
+            }
+            sender.sound_budget.1 += 1;
+            let community = sender.community.clone();
+            let bytes = bytes::Bytes::copy_from_slice(datagram);
+            for other in rooms.seats.values().filter(|s| {
+                s.conn.stable_id() != conn.stable_id()
+                    && !s.member.sound_off
+                    && s.participates(&community, audio.channel)
+            }) {
+                let _ = other.conn.send_datagram(bytes.clone());
+            }
+            return;
+        }
         if let Some(p) = Presence::decode(datagram) {
             let now = Instant::now();
             let mut rooms = self.rooms.lock().expect("not poisoned");

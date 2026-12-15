@@ -142,6 +142,8 @@ communities have voice channels instead.
 | **community server** | The server that runs communities (selfchat/community-server). | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
 | **community** | A place for a group of people on a community server: its channels, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
 | **Live** | Someone is sharing a screen or game window in a voice channel. | `screen` | broadcasting |
+| **Detect games** | Find a running game on this device and show it in your current voice channel when you choose. | `detect_games` | process scanning (on screen) |
+| **Share game audio** | Include sound from the app window you share in a voice channel. | `GameAudio` | loopback (on screen) |
 | **Game activity** | The game you choose to show in a voice channel, with optional details and a **Join game** link. | `GameActivity` | rich presence (on screen) |
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |

@@ -1715,6 +1715,16 @@ async fn screens_and_games_stay_in_the_voice_channel() {
         .unwrap();
     assert_eq!(recv.read_to_end(1024).await.unwrap(), bytes);
 
+    let sound = selfchat_proto::community_screen::GameAudio {
+        seat: a.id, channel: &a.channel, seq: 1, opus: &[1, 2],
+    }.encode().unwrap();
+    alice.conn.send_datagram(sound.clone().into()).unwrap();
+    let heard = tokio::time::timeout(WAIT, bob.conn.read_datagram()).await.unwrap().unwrap();
+    assert_eq!(heard.as_ref(), sound);
+    // A listener cannot send audio under the live person's seat.
+    bob.conn.send_datagram(sound.into()).unwrap();
+    alice.hears_nothing().await;
+
     // A valid frame for another seat or for the wrong channel must be dropped.
     for (seat, channel) in [(b.id, &a.channel), (a.id, &c.channel)] {
         let packet = Screen { seat, channel, frame: &frame }.encode().unwrap();
