@@ -599,7 +599,7 @@ impl Db {
             return refuse(Code::Invalid, "The community's key isn't valid.");
         }
         let name = clean_name(name, "community")?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         let taken = sqlx::query("UPDATE owner_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL AND expires_at > $1")
             .bind(now())
@@ -785,7 +785,7 @@ impl Db {
     ) -> Outcome<LiveEvent> {
         let name = name.map(|n| clean_name(n, "community")).transpose()?;
         let description = description.map(clean_topic).transpose()?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         require(
@@ -853,7 +853,7 @@ impl Db {
             return refuse(Code::Invalid, "That invite would never work.");
         }
         let code = new_invite_code();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         require(
@@ -966,7 +966,7 @@ impl Db {
         let Some((community,)) = invited else {
             return refuse(Code::NotFound, "This invite doesn't exist.");
         };
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         // Everything below is decided under the community's lock, so a ban,
         // a removal or another join can't come in between the checks and the
@@ -1029,7 +1029,7 @@ impl Db {
 
     /// Leaves a community. The owner can't.
     pub async fn leave(&self, community: &str, identity: &str) -> Outcome<LiveEvent> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         if member_in(conn, community, identity).await? == Role::Owner {
@@ -1049,7 +1049,7 @@ impl Db {
         identity: &str,
         ban: bool,
     ) -> Outcome<Option<LiveEvent>> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let me = access::access_in(conn, community, by).await?;
@@ -1095,7 +1095,7 @@ impl Db {
     }
 
     pub async fn unban(&self, community: &str, by: &str, identity: &str) -> Outcome<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         require(
@@ -1209,7 +1209,7 @@ impl Db {
         private_roles: Option<&[String]>,
     ) -> Outcome<(Channel, Vec<LiveEvent>)> {
         let name = clean_name(name, "channel")?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         let (me, here) = require(
@@ -1333,7 +1333,7 @@ impl Db {
                 ),
             );
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         channel_manager_in(conn, &community, channel, by, "change").await?;
@@ -1385,7 +1385,7 @@ impl Db {
         value: u32,
     ) -> Outcome<(Channel, LiveEvent)> {
         let community = self.channel_community(channel).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         channel_manager_in(conn, &community, channel, by, "change").await?;
@@ -1424,7 +1424,7 @@ impl Db {
 
     pub async fn delete_channel(&self, channel: &str, by: &str) -> Outcome<Vec<LiveEvent>> {
         let community = self.channel_community(channel).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         channel_manager_in(conn, &community, channel, by, "delete").await?;
@@ -1442,7 +1442,7 @@ impl Db {
         name: &str,
     ) -> Outcome<(Category, Vec<LiveEvent>)> {
         let name = clean_name(name, "category")?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         require(
@@ -1508,7 +1508,7 @@ impl Db {
     ) -> Outcome<(Category, LiveEvent)> {
         let community = self.category_community(category).await?;
         let name = clean_name(name, "category")?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -1564,7 +1564,7 @@ impl Db {
         expected: Option<&[String]>,
     ) -> Outcome<Vec<LiveEvent>> {
         let community = self.category_community(category).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -1644,7 +1644,7 @@ impl Db {
         by: &str,
         layout: &Layout,
     ) -> Outcome<LiveEvent> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         require(
@@ -1790,7 +1790,7 @@ impl Db {
     pub async fn pin(&self, id: &str, by: &str, on: bool) -> Outcome<Option<LiveEvent>> {
         let message = self.message(id).await?;
         let community = self.channel_community(&message.channel).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -2007,7 +2007,7 @@ impl Db {
         if nonce.is_empty() || nonce.len() > 64 {
             return refuse(Code::Invalid, "The message needs an id from the app.");
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         // Under the community's lock: still a member, the channel still
         // there, the nonce not used by a twin request, and the message
@@ -2173,7 +2173,7 @@ impl Db {
         let message = self.message(id).await?;
         let community = self.channel_community(&message.channel).await?;
         let text = clean_message(text)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -2228,7 +2228,7 @@ impl Db {
     pub async fn delete_message(&self, id: &str, by: &str) -> Outcome<LiveEvent> {
         let message = self.message(id).await?;
         let community = self.channel_community(&message.channel).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         let me = access::access_in(conn, &community, by).await?;
@@ -2281,7 +2281,7 @@ impl Db {
         if emoji.is_empty() || emoji.chars().count() > limits::REACTION {
             return refuse(Code::Invalid, "That isn't a reaction.");
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -2353,7 +2353,7 @@ impl Db {
         if name_color.is_some_and(|c| !selfchat_proto::dm::name_color(c)) {
             return refuse(Code::Invalid, "That isn't a name colour.");
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         let mut communities: Vec<(String,)> =
             sqlx::query_as("SELECT community FROM members WHERE identity = $1")
@@ -2616,6 +2616,29 @@ mod races {
         db.events_after(0, &[community.to_string()], 100_000)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn names_set_at_once_all_go_through() {
+        let (_dir, db, community) = setup().await;
+        let code = invite(&db, &community, None).await;
+        let mut asks = JoinSet::new();
+        for n in 0..12 {
+            let (db, code) = (db.clone(), code.clone());
+            asks.spawn(async move {
+                let who = format!("person-{n}");
+                db.join(&code, &who).await.map_err(|e| format!("{e:?}"))?;
+                for turn in 0..10 {
+                    db.set_profile(&who, &format!("Name {turn}"), None)
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok::<_, String>(())
+            });
+        }
+        while let Some(done) = asks.join_next().await {
+            done.unwrap().unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

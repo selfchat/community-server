@@ -131,7 +131,7 @@ impl Db {
         size: u64,
     ) -> Outcome<(CommunityEmoji, LiveEvent)> {
         let mime = mime.trim().to_ascii_lowercase();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, community).await?;
         check_add(conn, community, by, name, &mime, size).await?;
@@ -179,7 +179,7 @@ impl Db {
         name: &str,
     ) -> Outcome<(CommunityEmoji, LiveEvent)> {
         let community = self.emoji_community(emoji).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
@@ -222,7 +222,7 @@ impl Db {
     /// deletes them (the file id comes back).
     pub async fn remove_emoji(&self, emoji: &str, by: &str) -> Outcome<(String, LiveEvent)> {
         let community = self.emoji_community(emoji).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
         lock_community(conn, &community).await?;
         require(
