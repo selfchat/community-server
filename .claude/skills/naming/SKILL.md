@@ -142,9 +142,9 @@ communities have voice channels instead.
 | **community server** | The server that runs communities (selfchat/community-server). | `selfchat-community`, `community_server` | guild, instance, homeserver, hub |
 | **community** | A place for a group of people on a community server: its channels, members and roles. One server can run several. | `Community` | space, server (for a community), guild, workspace, hub |
 | **Live** | Someone is sharing a screen or game window in a voice channel. | `screen` | broadcasting |
-| **Detect games** | Find a running game on this device and show it in your current voice channel when you choose. | `detect_games` | process scanning (on screen) |
+| **Show the game I'm playing** | A setting (Settings › **Games**): selfchat finds the game running on this computer and shows it to your friends and communities. **Where it shows** turns it off for friends or for one community. | `detect_games`, `useGames` | process scanning, detect games (on screen) |
 | **Share game audio** | Include sound from the app window you share in a voice channel. | `GameAudio` | loopback (on screen) |
-| **Game activity** | The game you choose to show in a voice channel, with optional details and a **Join game** link. | `GameActivity` | rich presence (on screen) |
+| **Game activity** | The game you're playing: its name and for how long. Friends see it, and so do your communities. In a voice channel it can also have details and a **Join game** link you add. On screen it reads **Playing** and the game's name. | `GameActivity`, `Playing`, `SetGame` | rich presence (on screen) |
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
 | **role**, **member**, **moderator**, **owner** | People and permissions in a community. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |

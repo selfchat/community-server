@@ -1740,3 +1740,63 @@ async fn screens_and_games_stay_in_the_voice_channel() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn members_see_what_others_are_playing_until_they_disconnect() {
+    use selfchat_proto::community_screen::GameActivity;
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let code = invite_code(&alice, &id, None).await;
+    let bob = App::new(&server).await;
+    join(&bob, &code).await;
+    let stranger = App::new(&server).await;
+    let mut live = alice.subscribe(0).await;
+
+    let chess = GameActivity {
+        title: "Chess".into(),
+        details: String::new(),
+        join: String::new(),
+        started: 42,
+    };
+    let set = |game| Req::SetGame {
+        community: id.clone(),
+        game,
+    };
+    // Nobody from outside, and nothing that isn't a game.
+    for (app, game) in [
+        (&stranger, chess.clone()),
+        (
+            &bob,
+            GameActivity {
+                title: " ".into(),
+                ..chess.clone()
+            },
+        ),
+    ] {
+        assert!(matches!(app.ask(set(Some(game))).await, Res::Error { .. }));
+    }
+    bob.ok(set(Some(chess.clone()))).await;
+    let next = async |live: &mut RecvStream| loop {
+        if let EventKind::Playing { identity, game } = next_event(live).await.event {
+            return (identity, game);
+        }
+    };
+    assert_eq!(next(&mut live).await, (bob.id(), Some(chess.clone())));
+    let Res::Community { community } = alice
+        .ok(Req::Community {
+            community: id.clone(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(community.playing.len(), 1);
+    assert_eq!(community.playing[0].game, chess);
+
+    // Closing the app ends it.
+    let who = bob.id();
+    bob.conn.close(0u32.into(), b"");
+    assert_eq!(next(&mut live).await, (who, None));
+}

@@ -38,6 +38,7 @@ const FEATURES: &[&str] = &[
     "reports",
     "search",
     "emoji",
+    "games",
 ];
 
 /// Everything connections share.
@@ -71,6 +72,11 @@ impl Server {
     /// Publishes events, and whoever they take out of voice.
     fn publish(&self, events: Vec<LiveEvent>) {
         let gone = self.voice.after(&events);
+        for e in &events {
+            if let EventKind::MemberLeft { identity } = &e.event {
+                self.hub.member_gone(&e.community, identity);
+            }
+        }
         self.hub.publish_all(events);
         self.hub.publish_all(gone);
     }
@@ -143,6 +149,7 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
     if let Some(left) = server.voice.leave(&conn) {
         server.hub.publish(left);
     }
+    stopped_playing(&server, &conn);
     if let Some(identity) = session.identity.get() {
         if server.hub.depart(identity) {
             presence(&server, identity, false).await;
@@ -468,6 +475,30 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             let me = signed_in(session)?;
             limit(server, me, Action::Profile)?;
             hub.publish_all(db.set_profile(me, &name, name_color.as_deref()).await?);
+            Res::Ok
+        }
+        Req::SetGame { community, game } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Game)?;
+            if db.role(&community, me).await?.is_none() {
+                return Err(Fail::Refused(
+                    Code::NotFound,
+                    "That community isn't here.".into(),
+                ));
+            }
+            if game.as_ref().is_some_and(|g| !g.valid()) {
+                return Err(Fail::Refused(
+                    Code::Invalid,
+                    "That game can't be shown.".into(),
+                ));
+            }
+            let change = hub.set_game(session.conn.stable_id(), &community, me, game);
+            hub.publish_all(change.map(playing));
+            // It closed while this was being answered: nothing else would
+            // forget the game.
+            if session.conn.close_reason().is_some() {
+                stopped_playing(server, &session.conn);
+            }
             Res::Ok
         }
         Req::Leave { community } => {
@@ -1021,7 +1052,27 @@ async fn snapshot(
     state
         .voice
         .retain(|v| state.channels.iter().any(|c| c.id == v.channel));
+    state.playing = server.hub.playing(community);
+    state
+        .playing
+        .retain(|p| state.members.iter().any(|m| m.identity == p.identity));
     Ok(state)
+}
+
+/// The event that says what someone's playing in a community now.
+fn playing((community, identity, game): crate::hub::Change) -> LiveEvent {
+    LiveEvent {
+        id: 0,
+        community,
+        at: now_ms(),
+        event: EventKind::Playing { identity, game },
+    }
+}
+
+/// A connection closed: the games it told of are over.
+fn stopped_playing(server: &Server, conn: &Connection) {
+    let gone = server.hub.forget_games(conn.stable_id());
+    server.hub.publish_all(gone.into_iter().map(playing));
 }
 
 /// Tells someone's communities they came online or went offline.
@@ -1272,6 +1323,8 @@ enum Action {
     Voice,
     /// Setting your name.
     Profile,
+    /// Saying which game you're playing, once per community.
+    Game,
     /// Reporting messages and people.
     Report,
     /// Searching messages.
@@ -1287,6 +1340,7 @@ impl Action {
             Action::Message => 120,
             Action::Voice => 60,
             Action::Profile => 20,
+            Action::Game => 240,
             Action::Report => 10,
             Action::Search => 60,
         }

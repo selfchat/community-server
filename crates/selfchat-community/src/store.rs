@@ -769,8 +769,9 @@ impl Db {
             roles: me.all.clone(),
             owner: access::owner_in(conn, community).await?.unwrap_or_default(),
             latest,
-            // Who's in voice is filled in by whoever knows (`serve`).
+            // Who's in voice and playing is filled in by whoever knows (`serve`).
             voice: Vec::new(),
+            playing: Vec::new(),
             emoji: emoji::emoji_in(conn, community).await?,
         })
     }
