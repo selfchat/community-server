@@ -21,7 +21,10 @@
 //! Nothing here is kept: a voice channel empties when the server restarts,
 //! and apps join again.
 
-use selfchat_proto::community_screen::{GameAudio, Presence, Screen};
+use selfchat_proto::call::VideoTrack;
+use selfchat_proto::community_screen::{
+    ChannelKeyframe, ChannelVideo, GameAudio, Presence, Screen,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +57,13 @@ struct Seat {
     conn: Connection,
     speaking: Speaking,
     presence: Option<(Instant, bool)>,
+    /// When they last sent a [`ChannelVideo`], and whether their camera is on.
+    said_video: Option<(Instant, bool)>,
+    /// Cameras on their way to them, apart from shared screens.
+    cameras: Arc<tokio::sync::Semaphore>,
+    camera_budget: (Instant, usize),
+    /// Requests for full pictures they sent this second.
+    asked: (Instant, usize),
     video: Arc<tokio::sync::Semaphore>,
     budget: (Instant, usize),
     sound_budget: (Instant, usize),
@@ -213,6 +223,10 @@ impl Voice {
                 video: Arc::new(tokio::sync::Semaphore::new(4)),
                 budget: (Instant::now(), 0),
                 sound_budget: (Instant::now(), 0),
+                said_video: None,
+                cameras: Arc::new(tokio::sync::Semaphore::new(8)),
+                camera_budget: (Instant::now(), 0),
+                asked: (Instant::now(), 0),
             },
         );
         events.push(event(
@@ -476,13 +490,9 @@ impl Voice {
                 return;
             }
             // 50 packets a second, with a little room for jitter.
-            if sender.sound_budget.0.elapsed() >= Duration::from_secs(1) {
-                sender.sound_budget = (Instant::now(), 0);
-            }
-            if sender.sound_budget.1 >= 60 {
+            if !spend(&mut sender.sound_budget, 1, 60) {
                 return;
             }
-            sender.sound_budget.1 += 1;
             let community = sender.community.clone();
             let bytes = bytes::Bytes::copy_from_slice(datagram);
             for other in rooms.seats.values().filter(|s| {
@@ -517,6 +527,58 @@ impl Voice {
                 .filter(|s| s.participates(&community, &p.channel))
             {
                 let _ = other.conn.send_datagram(data.clone());
+            }
+            return;
+        }
+        // Their camera, and which video codecs they can play. They get it
+        // back too, so their app knows this server passes on cameras.
+        if let Some(p) = ChannelVideo::decode(datagram) {
+            let now = Instant::now();
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let Some(seat) = rooms.seats.get_mut(&conn.stable_id()) else {
+                return;
+            };
+            let community = seat.community.clone();
+            if seat.member.id != p.seat
+                || !seat.participates(&community, p.channel)
+                || seat
+                    .said_video
+                    .is_some_and(|(at, _)| now.duration_since(at) < Duration::from_millis(100))
+            {
+                return;
+            }
+            seat.said_video = Some((now, p.camera));
+            let data = bytes::Bytes::copy_from_slice(datagram);
+            for other in rooms
+                .seats
+                .values()
+                .filter(|s| s.participates(&community, p.channel))
+            {
+                let _ = other.conn.send_datagram(data.clone());
+            }
+            return;
+        }
+        // Someone missed part of a video: only its sender needs to know.
+        if let Some(p) = ChannelKeyframe::decode(datagram) {
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let Some(seat) = rooms.seats.get_mut(&conn.stable_id()) else {
+                return;
+            };
+            let community = seat.community.clone();
+            if seat.member.id != p.seat
+                || !seat.participates(&community, p.channel)
+                || !spend(&mut seat.asked, 1, 30)
+            {
+                return;
+            }
+            let sender = rooms
+                .seats
+                .values()
+                .find(|s| s.member.id == p.of && s.participates(&community, p.channel));
+            if let Some(s) = sender {
+                let _ = s
+                    .conn
+                    .send_datagram(bytes::Bytes::copy_from_slice(datagram));
             }
             return;
         }
@@ -570,29 +632,40 @@ impl Voice {
         let Some(sender) = rooms.seats.get_mut(&conn.stable_id()) else {
             return;
         };
-        if sender.member.id != frame.seat
-            || sender.member.channel != frame.channel
-            || !sender
-                .presence
-                .is_some_and(|(at, live)| live && at.elapsed() < Duration::from_secs(6))
-        {
+        if sender.member.id != frame.seat || sender.member.channel != frame.channel {
             return;
         }
-        if sender.budget.0.elapsed() >= Duration::from_secs(1) {
-            sender.budget = (Instant::now(), 0);
+        let camera = frame.track() == VideoTrack::Camera;
+        let on = if camera {
+            sender.said_video
+        } else {
+            sender.presence
+        };
+        if !on.is_some_and(|(at, live)| live && at.elapsed() < Duration::from_secs(6)) {
+            return;
         }
-        // At most 5 MiB per second, charging tiny frames at least 32 KiB.
-        sender.budget.1 = sender.budget.1.saturating_add(bytes.len().max(32768));
-        if sender.budget.1 > 5 * 1024 * 1024 {
+        // At most 5 MiB per second for a screen and 2 for a camera, charging
+        // tiny frames at least 32 KiB.
+        let cost = bytes.len().max(32768);
+        let fits = if camera {
+            spend(&mut sender.camera_budget, cost, 2 * 1024 * 1024)
+        } else {
+            spend(&mut sender.budget, cost, 5 * 1024 * 1024)
+        };
+        if !fits {
             return;
         }
         let community = sender.community.clone();
         let channel = sender.member.channel.clone();
         let data = bytes::Bytes::from(bytes);
         for other in rooms.seats.values().filter(|s| {
-            s.conn.stable_id() != conn.stable_id() && s.participates(&community, &channel)
+            s.conn.stable_id() != conn.stable_id()
+                && s.participates(&community, &channel)
+                // Apps that never said can't show a camera.
+                && (!camera || s.said_video.is_some())
         }) {
-            let Ok(permit) = other.video.clone().try_acquire_owned() else {
+            let room = if camera { &other.cameras } else { &other.video };
+            let Ok(permit) = room.clone().try_acquire_owned() else {
                 continue;
             };
             let target = other.conn.clone();
@@ -609,6 +682,15 @@ impl Voice {
             });
         }
     }
+}
+
+/// Takes `cost` from a budget of `most` a second. False if it's spent.
+fn spend(budget: &mut (Instant, usize), cost: usize, most: usize) -> bool {
+    if budget.0.elapsed() >= Duration::from_secs(1) {
+        *budget = (Instant::now(), 0);
+    }
+    budget.1 = budget.1.saturating_add(cost);
+    budget.1 <= most
 }
 
 impl Seat {
