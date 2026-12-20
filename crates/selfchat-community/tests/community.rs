@@ -1746,6 +1746,31 @@ async fn screens_and_games_stay_in_the_voice_channel() {
     bob.conn.send_datagram(sound.into()).unwrap();
     alice.hears_nothing().await;
 
+    // The codecs Bob can play reach Alice, under Bob's seat only.
+    use selfchat_proto::call::VideoCodec;
+    use selfchat_proto::community_screen::ChannelCodecs;
+    let codecs = |seat: u32, channel: &str| {
+        let codecs = vec![VideoCodec::H264, VideoCodec::Av1];
+        ChannelCodecs {
+            seat,
+            channel,
+            codecs,
+        }
+        .encode()
+        .unwrap()
+    };
+    for wrong in [codecs(a.id, &b.channel), codecs(b.id, &c.channel)] {
+        bob.conn.send_datagram(wrong.into()).unwrap();
+    }
+    alice.hears_nothing().await;
+    let said = codecs(b.id, &b.channel);
+    bob.conn.send_datagram(said.clone().into()).unwrap();
+    let heard = tokio::time::timeout(WAIT, alice.conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.as_ref(), said);
+
     // A valid frame for another seat or for the wrong channel must be dropped.
     for (seat, channel) in [(b.id, &a.channel), (a.id, &c.channel)] {
         let packet = Screen {

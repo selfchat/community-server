@@ -21,7 +21,7 @@
 //! Nothing here is kept: a voice channel empties when the server restarts,
 //! and apps join again.
 
-use selfchat_proto::community_screen::{GameAudio, Presence, Screen};
+use selfchat_proto::community_screen::{ChannelCodecs, GameAudio, Presence, Screen};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ struct Seat {
     conn: Connection,
     speaking: Speaking,
     presence: Option<(Instant, bool)>,
+    /// When they last said which video codecs they can play.
+    codecs: Option<Instant>,
     video: Arc<tokio::sync::Semaphore>,
     budget: (Instant, usize),
     sound_budget: (Instant, usize),
@@ -213,6 +215,7 @@ impl Voice {
                 video: Arc::new(tokio::sync::Semaphore::new(4)),
                 budget: (Instant::now(), 0),
                 sound_budget: (Instant::now(), 0),
+                codecs: None,
             },
         );
         events.push(event(
@@ -516,6 +519,31 @@ impl Voice {
                 .values()
                 .filter(|s| s.participates(&community, &p.channel))
             {
+                let _ = other.conn.send_datagram(data.clone());
+            }
+            return;
+        }
+        // Which video codecs they can play, for whoever shares a screen.
+        if let Some(p) = ChannelCodecs::decode(datagram) {
+            let now = Instant::now();
+            let mut rooms = self.rooms.lock().expect("not poisoned");
+            let Some(seat) = rooms.seats.get_mut(&conn.stable_id()) else {
+                return;
+            };
+            let community = seat.community.clone();
+            if seat.member.id != p.seat
+                || !seat.participates(&community, p.channel)
+                || seat
+                    .codecs
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_millis(100))
+            {
+                return;
+            }
+            seat.codecs = Some(now);
+            let data = bytes::Bytes::copy_from_slice(datagram);
+            for other in rooms.seats.values().filter(|s| {
+                s.conn.stable_id() != conn.stable_id() && s.participates(&community, p.channel)
+            }) {
                 let _ = other.conn.send_datagram(data.clone());
             }
             return;
