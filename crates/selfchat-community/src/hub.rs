@@ -219,6 +219,14 @@ impl Hub {
             .retain(|g| g.community != community || g.identity != identity);
     }
 
+    /// A community was deleted.
+    pub fn community_gone(&self, community: &str) {
+        self.games
+            .lock()
+            .expect("not poisoned")
+            .retain(|g| g.community != community);
+    }
+
     /// Who's playing what in a community.
     pub fn playing(&self, community: &str) -> Vec<Playing> {
         let games = self.games.lock().expect("not poisoned");

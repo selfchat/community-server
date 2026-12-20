@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use selfchat_proto::community::{
     CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res, EventKind,
-    InvitePreview, LiveEvent, Permission, ServerInfo,
+    InvitePreview, LiveEvent, Permission, PictureKind, ServerInfo,
 };
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
 use tokio::sync::broadcast::error::RecvError;
@@ -39,6 +39,12 @@ const FEATURES: &[&str] = &[
     "search",
     "emoji",
     "games",
+    "roleColors",
+    "serverVersion",
+    "pictures",
+    "bans",
+    "moderatorLog",
+    "deleteCommunity",
 ];
 
 /// Everything connections share.
@@ -73,8 +79,12 @@ impl Server {
     fn publish(&self, events: Vec<LiveEvent>) {
         let gone = self.voice.after(&events);
         for e in &events {
-            if let EventKind::MemberLeft { identity } = &e.event {
-                self.hub.member_gone(&e.community, identity);
+            match &e.event {
+                EventKind::MemberLeft { identity } => {
+                    self.hub.member_gone(&e.community, identity);
+                }
+                EventKind::CommunityDeleted => self.hub.community_gone(&e.community),
+                _ => {}
             }
         }
         self.hub.publish_all(events);
@@ -93,12 +103,23 @@ impl Server {
         }
     }
 
-    pub fn info() -> ServerInfo {
-        ServerInfo {
+    /// What this server is, for `identity` (none before signing in). Its
+    /// version is only for people allowed to see it: it tells anyone what
+    /// the server is running.
+    async fn info(&self, identity: Option<&str>) -> Outcome<ServerInfo> {
+        let shown = match identity {
+            Some(identity) => self.db.may_see_version(identity).await?,
+            None => false,
+        };
+        Ok(ServerInfo {
             protocol: selfchat_proto::PROTOCOL_VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: if shown {
+                env!("CARGO_PKG_VERSION").into()
+            } else {
+                String::new()
+            },
             features: FEATURES.iter().map(|f| f.to_string()).collect(),
-        }
+        })
     }
 }
 
@@ -212,6 +233,15 @@ async fn stream(
             size,
         }) => match add_emoji(&mut recv, &community, &name, &mime, size, server, session).await {
             Ok(emoji) => Res::Emoji { emoji },
+            Err(fail) => refusal(fail),
+        },
+        Some(Req::SetCommunityPicture {
+            community,
+            kind,
+            mime,
+            size,
+        }) => match set_picture(&mut recv, &community, kind, &mime, size, server, session).await {
+            Ok(()) => Res::Ok,
             Err(fail) => refusal(fail),
         },
         Some(req) => match answer(req, server, session).await {
@@ -343,6 +373,51 @@ async fn add_emoji(
     }
 }
 
+/// A new picture or banner: checked, read from the stream, then kept in
+/// place of the old one.
+async fn set_picture(
+    recv: &mut RecvStream,
+    community: &str,
+    kind: PictureKind,
+    mime: &str,
+    size: u64,
+    server: &Server,
+    session: &Session,
+) -> Outcome<()> {
+    let me = signed_in(session)?;
+    limit(server, me, Action::Message)?;
+    server
+        .db
+        .check_picture(community, me, kind, mime, size)
+        .await?;
+    let id = crate::store::new_id();
+    if let Err(e) = server.files.receive(&id, recv, size).await {
+        tracing::debug!(error = %e, "a community's picture didn't finish");
+        return Err(Fail::Refused(
+            Code::Invalid,
+            "The picture didn't finish uploading. Try again.".into(),
+        ));
+    }
+    match server
+        .db
+        .set_picture(community, me, kind, &id, mime, size)
+        .await
+    {
+        Ok((old, event)) => {
+            server.files.keep(&id).await?;
+            if let Some(old) = old {
+                server.files.remove(&old).await;
+            }
+            server.publish(vec![event]);
+            Ok(())
+        }
+        Err(fail) => {
+            server.files.discard(&id).await;
+            Err(fail)
+        }
+    }
+}
+
 /// A download: the file's frame, then its bytes.
 async fn download(
     mut send: SendStream,
@@ -410,13 +485,15 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
     let hub = &server.hub;
     Ok(match req {
         Req::Info => Res::Info {
-            server: Server::info(),
+            server: server
+                .info(session.identity.get().map(String::as_str))
+                .await?,
         },
         Req::Hello { cert } => {
             if let Some(identity) = session.identity.get() {
                 return Ok(Res::Welcome {
                     identity: identity.clone(),
-                    server: Server::info(),
+                    server: server.info(Some(identity)).await?,
                 });
             }
             limit(server, &session.device, Action::SignIn)?;
@@ -433,8 +510,8 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 presence(server, &identity, true).await;
             }
             Res::Welcome {
+                server: server.info(Some(&identity)).await?,
                 identity,
-                server: Server::info(),
             }
         }
         Req::PreviewInvite { code } => {
@@ -1037,8 +1114,38 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             server.publish(vec![event]);
             Res::Ok
         }
+        Req::RemoveCommunityPicture { community, kind } => {
+            let me = signed_in(session)?;
+            if let Some((file, event)) = db.remove_picture(&community, me, kind).await? {
+                server.files.remove(&file).await;
+                server.publish(vec![event]);
+            }
+            Res::Ok
+        }
+        Req::Bans { community } => Res::Bans {
+            bans: db.bans(&community, signed_in(session)?).await?,
+        },
+        Req::ModeratorLog {
+            community,
+            before,
+            limit,
+        } => {
+            let (entries, more) = db
+                .moderator_log(&community, signed_in(session)?, before, limit)
+                .await?;
+            Res::ModeratorLog { entries, more }
+        }
+        Req::DeleteCommunity { community } => {
+            let (files, event) = db.delete_community(&community, signed_in(session)?).await?;
+            tracing::info!("a community was deleted by its owner");
+            server.publish(vec![event]);
+            for file in files {
+                server.files.remove(&file).await;
+            }
+            Res::Ok
+        }
         // Handled in `stream`, like an upload.
-        Req::AddEmoji { .. } => {
+        Req::AddEmoji { .. } | Req::SetCommunityPicture { .. } => {
             return Err(Fail::Refused(
                 Code::Invalid,
                 "Send that on a stream of its own.".into(),
@@ -1194,6 +1301,22 @@ async fn subscribe(
             continue;
         }
         let community = event.community.clone();
+        if event.event == EventKind::CommunityDeleted {
+            // Apps that don't know this event understand leaving.
+            let gone = LiveEvent {
+                id: 0,
+                community: community.clone(),
+                at: event.at,
+                event: EventKind::MemberLeft {
+                    identity: me.clone(),
+                },
+            };
+            write(&mut send, &event).await?;
+            write(&mut send, &gone).await?;
+            communities.remove(&community);
+            sights.remove(&community);
+            continue;
+        }
         if !sights.contains_key(&community) || Sight::changed_by(&event.event, &me) {
             let mut sight = Sight::read(server, &community, &me).await?;
             if let Some(old) = sights.remove(&community) {

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use selfchat_community::db::{Backend, Db};
 use selfchat_community::migrate::to_postgres;
+use selfchat_proto::community::PictureKind;
 use selfchat_proto::identity::DeviceKey;
 
 async fn fresh_postgres(admin: &str) -> String {
@@ -66,6 +67,10 @@ async fn everything_moves_to_postgres_once() {
     }
     old.react(&last, "alice", "🎉", true).await.unwrap();
     old.pin(&last, "alice", true).await.unwrap();
+    old.remove(&id, "alice", "mallory", true).await.unwrap();
+    old.set_picture(&id, "alice", PictureKind::Banner, "f1", "image/png", 3)
+        .await
+        .unwrap();
 
     let url = fresh_postgres(&admin).await;
     let new = Db::open(Some(&url), dir.path()).await.unwrap();
@@ -89,6 +94,15 @@ async fn everything_moves_to_postgres_once() {
     assert_eq!(
         json(&new.messages(&general, "bob", None, 100).await.unwrap().0),
         json(&old.messages(&general, "bob", None, 100).await.unwrap().0)
+    );
+    let bans = new.bans(&id, "alice").await.unwrap();
+    assert_eq!(bans[0].by.as_deref(), Some("alice"));
+    assert_eq!(bans, old.bans(&id, "alice").await.unwrap());
+    let (log, _) = new.moderator_log(&id, "alice", None, 10).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log,
+        old.moderator_log(&id, "alice", None, 10).await.unwrap().0
     );
     let all = [id.clone()];
     assert_eq!(

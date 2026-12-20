@@ -16,8 +16,8 @@ use selfchat_community::serve::Server;
 use selfchat_proto::call::AudioPacket;
 use selfchat_proto::community::{
     ChannelKind, CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res,
-    CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, OverrideTarget,
-    Permission, Role, EVERYONE,
+    CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, LogEntry,
+    ModeratorAction, OverrideTarget, Permission, PictureKind, Role, EVERYONE,
 };
 use selfchat_proto::community::{VoiceAudio, VoiceMember};
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
@@ -1926,4 +1926,540 @@ async fn event_numbers_appear_in_order_across_communities() {
     let kept: Vec<u64> = kept.iter().map(|e| e.id).collect();
     assert!(kept.len() >= 360);
     assert_eq!(seen, kept, "some were skipped");
+}
+
+// Pictures, bans, the moderator log, versions and deleting ---------------------------
+
+impl App {
+    /// Sets a community's picture or banner: the request, then its bytes.
+    async fn set_picture(
+        &self,
+        community: &str,
+        kind: PictureKind,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Res {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        let req = Req::SetCommunityPicture {
+            community: community.into(),
+            kind,
+            mime: mime.into(),
+            size: bytes.len() as u64,
+        };
+        send.write_all(&encode_frame(&req).unwrap()).await.unwrap();
+        // A refused picture may stop reading before every byte is sent.
+        let _ = send.write_all(bytes).await;
+        let _ = send.finish();
+        read(&mut recv).await
+    }
+
+    async fn log(&self, community: &str, before: Option<u64>, limit: u32) -> (Vec<LogEntry>, bool) {
+        match self
+            .ok(Req::ModeratorLog {
+                community: community.into(),
+                before,
+                limit,
+            })
+            .await
+        {
+            Res::ModeratorLog { entries, more } => (entries, more),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The server's version, as this person is told it.
+    async fn version(&self) -> String {
+        match self.ok(Req::Info).await {
+            Res::Info { server } => server.version,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn named(&self, name: &str) {
+        self.ok(Req::SetProfile {
+            name: name.into(),
+            name_color: None,
+        })
+        .await;
+    }
+
+    /// Makes a role and returns its id.
+    async fn role(&self, community: &str, name: &str, permissions: &[Permission]) -> String {
+        match self
+            .ok(Req::CreateRole {
+                community: community.into(),
+                name: name.into(),
+                color: None,
+                permissions: permissions.to_vec(),
+            })
+            .await
+        {
+            Res::Role { role } => role.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn give(&self, community: &str, who: &App, roles: &[&str]) {
+        self.ok(Req::SetMemberRoles {
+            community: community.into(),
+            identity: who.id(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_community_has_a_picture_and_a_banner() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let id = alices_community(&server, &alice).await.summary.id;
+    let bob = App::new(&server).await;
+    let joined = join(&bob, &invite_code(&alice, &id, None).await).await;
+    assert_eq!(
+        (joined.summary.picture, joined.summary.banner),
+        (None, None)
+    );
+    let mut live = bob.subscribe(joined.latest).await;
+
+    let picture = vec![7u8; 5000];
+    for (app, mime, bytes, code) in [
+        (&bob, "image/png", picture.clone(), Code::NotAllowed),
+        (&alice, "image/gif", picture.clone(), Code::Invalid),
+        (&alice, "image/svg+xml", picture.clone(), Code::Invalid),
+        (&alice, "image/png", vec![], Code::Invalid),
+        (&alice, "image/png", vec![1; 1024 * 1024 + 1], Code::Invalid),
+    ] {
+        match app
+            .set_picture(&id, PictureKind::Picture, mime, &bytes)
+            .await
+        {
+            Res::Error { code: got, .. } => assert_eq!(got, code, "{mime}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let set = alice
+        .set_picture(&id, PictureKind::Picture, "image/png", &picture)
+        .await;
+    assert_eq!(set, Res::Ok);
+    let first = match next_event(&mut live).await.event {
+        EventKind::CommunityUpdated { summary } => {
+            assert_eq!(summary.banner, None);
+            summary.picture.unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(bob.download(&first).await, Ok(picture.clone()));
+    assert_eq!(server.files_swept().await, 0, "the picture is kept");
+    let carol = App::new(&server).await;
+    assert_eq!(carol.download(&first).await, Err(Code::NotFound));
+
+    // A banner is apart from the picture, and a new picture replaces it.
+    let wide = vec![9u8; 2 * 1024 * 1024];
+    let set = alice
+        .set_picture(&id, PictureKind::Banner, "image/webp", &wide)
+        .await;
+    assert_eq!(set, Res::Ok);
+    next_event(&mut live).await;
+    let set = alice
+        .set_picture(&id, PictureKind::Picture, "image/jpeg", &[1, 2, 3])
+        .await;
+    assert_eq!(set, Res::Ok);
+    let now = match next_event(&mut live).await.event {
+        EventKind::CommunityUpdated { summary } => summary,
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(now.picture.as_ref(), Some(&first));
+    assert_eq!(bob.download(&first).await, Err(Code::NotFound));
+    assert!(!server.files.has(&first), "the old one's bytes are gone");
+    assert_eq!(bob.download(now.banner.as_ref().unwrap()).await, Ok(wide));
+
+    // Someone invited sees that it has one before joining.
+    let code = invite_code(&alice, &id, None).await;
+    match carol.ok(Req::PreviewInvite { code }).await {
+        Res::Invite { preview } => assert_eq!(preview.community.picture, now.picture),
+        other => panic!("{other:?}"),
+    }
+
+    let remove = Req::RemoveCommunityPicture {
+        community: id.clone(),
+        kind: PictureKind::Banner,
+    };
+    bob.refused(remove.clone(), Code::NotAllowed).await;
+    alice.ok(remove.clone()).await;
+    match next_event(&mut live).await.event {
+        EventKind::CommunityUpdated { summary } => {
+            assert_eq!((summary.picture, summary.banner), (now.picture, None))
+        }
+        other => panic!("{other:?}"),
+    }
+    alice.ok(remove).await;
+    assert!(!server.files.has(now.banner.as_ref().unwrap()));
+}
+
+#[tokio::test]
+async fn bans_say_who_and_when_and_moderators_see_what_was_done() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let (id, channel) = (community.summary.id.clone(), general(&community));
+    let (bob, carol, dave) = (
+        App::new(&server).await,
+        App::new(&server).await,
+        App::new(&server).await,
+    );
+    for (app, name) in [(&alice, "Alice"), (&bob, "Bob"), (&carol, "Carol")] {
+        app.named(name).await;
+    }
+    let code = invite_code(&alice, &id, None).await;
+    for app in [&bob, &carol, &dave] {
+        join(app, &code).await;
+    }
+    alice.give(&id, &bob, &["moderators"]).await;
+    // A channel moderators can't see.
+    let hidden = match alice
+        .ok(Req::CreateChannel {
+            community: id.clone(),
+            name: "secret".into(),
+            kind: ChannelKind::Text,
+            category: None,
+        })
+        .await
+    {
+        Res::Channel { channel } => channel.id,
+        other => panic!("{other:?}"),
+    };
+    alice
+        .ok(Req::SetOverride {
+            place: hidden.clone(),
+            who: OverrideTarget::Role {
+                id: EVERYONE.into(),
+            },
+            allow: vec![],
+            deny: vec![Permission::ViewChannel],
+        })
+        .await;
+    alice
+        .ok(Req::SetOverride {
+            place: hidden.clone(),
+            who: OverrideTarget::Member {
+                identity: carol.id(),
+            },
+            allow: vec![Permission::ViewChannel, Permission::SendMessages],
+            deny: vec![],
+        })
+        .await;
+
+    // Your own message isn't a moderator's doing.
+    let own = send(&bob, &channel, "Oops", "n0").await;
+    bob.ok(Req::Delete { message: own }).await;
+    let said = send(&carol, &channel, "Something rude", "n1").await;
+    bob.ok(Req::Delete { message: said }).await;
+    let said = send(&carol, &hidden, "Something else", "n2").await;
+    alice.ok(Req::Delete { message: said }).await;
+    bob.ok(Req::Remove {
+        community: id.clone(),
+        identity: dave.id(),
+    })
+    .await;
+    let ban = Req::Ban {
+        community: id.clone(),
+        identity: carol.id(),
+    };
+    bob.ok(ban.clone()).await;
+    // Again changes nothing: still Bob's ban, written down once.
+    alice.ok(ban).await;
+
+    let bans = Req::Bans {
+        community: id.clone(),
+    };
+    carol.refused(bans.clone(), Code::NotFound).await;
+    match bob.ok(bans.clone()).await {
+        Res::Bans { bans } => {
+            assert_eq!(bans.len(), 1);
+            let ban = &bans[0];
+            assert_eq!((&ban.identity, ban.name.as_str()), (&carol.id(), "Carol"));
+            assert_eq!(
+                (ban.by.as_ref(), ban.by_name.as_str()),
+                (Some(&bob.id()), "Bob")
+            );
+            assert!(
+                ban.at > 1_600_000_000 && ban.at < 100_000_000_000,
+                "seconds"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    alice
+        .ok(Req::Unban {
+            community: id.clone(),
+            identity: carol.id(),
+        })
+        .await;
+    assert_eq!(bob.ok(bans).await, Res::Bans { bans: vec![] });
+    join(&carol, &code).await;
+
+    let (entries, more) = bob.log(&id, None, 50).await;
+    assert!(!more);
+    let deleted = |entry: &LogEntry| match &entry.action {
+        ModeratorAction::MessageDeleted { name, channel, .. } => (name.clone(), channel.clone()),
+        other => panic!("{other:?}"),
+    };
+    let who: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| {
+            let what = match &e.action {
+                ModeratorAction::MemberUnbanned { .. } => "unbanned",
+                ModeratorAction::MemberBanned { .. } => "banned",
+                ModeratorAction::MemberRemoved { .. } => "removed",
+                ModeratorAction::MessageDeleted { .. } => "deleted",
+                ModeratorAction::RolesGiven { .. } => "roles",
+                _ => "other",
+            };
+            (e.by_name.as_str(), what)
+        })
+        .collect();
+    assert_eq!(
+        who,
+        [
+            ("Alice", "unbanned"),
+            ("Bob", "banned"),
+            ("Bob", "removed"),
+            ("Alice", "deleted"),
+            ("Bob", "deleted"),
+            ("Alice", "roles"),
+        ],
+        "newest first"
+    );
+    assert_eq!(deleted(&entries[3]), ("Carol".into(), None), "hidden");
+    assert_eq!(deleted(&entries[4]), ("Carol".into(), Some(channel)));
+    assert_eq!(
+        deleted(&alice.log(&id, None, 50).await.0[3]).1,
+        Some(hidden)
+    );
+    match &entries[5].action {
+        ModeratorAction::RolesGiven {
+            identity, added, ..
+        } => {
+            assert_eq!(identity, &bob.id());
+            assert_eq!(added, &["Moderators"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let written = serde_json::to_string(&entries).unwrap();
+    assert!(!written.contains("rude"), "never what was said");
+
+    // A page at a time.
+    let (first, more) = bob.log(&id, None, 4).await;
+    assert!(more);
+    let (rest, more) = bob.log(&id, Some(first[3].id), 4).await;
+    assert!(!more);
+    assert_eq!([first, rest].concat(), entries);
+    carol
+        .refused(
+            Req::ModeratorLog {
+                community: id.clone(),
+                before: None,
+                limit: 10,
+            },
+            Code::NotAllowed,
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn roles_changed_are_written_down_and_can_have_a_colour_of_their_own() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let id = alices_community(&server, &alice).await.summary.id;
+    let role = alice.role(&id, "Artists", &[]).await;
+    let update = |name: Option<&str>, color: Option<&str>| Req::UpdateRole {
+        community: id.clone(),
+        role: role.clone(),
+        name: name.map(String::from),
+        color: color.map(String::from),
+        listed: None,
+        permissions: None,
+    };
+    match alice.ok(update(None, Some("#12AB9f"))).await {
+        Res::Role { role } => assert_eq!(role.color.as_deref(), Some("#12ab9f")),
+        other => panic!("{other:?}"),
+    }
+    alice
+        .refused(update(None, Some("#12ab9")), Code::Invalid)
+        .await;
+    // Nothing changed, so there's nothing to write down.
+    alice.ok(update(Some("Artists"), Some("#12ab9f"))).await;
+    alice.ok(update(Some("Painters"), Some("sky"))).await;
+    alice
+        .ok(Req::DeleteRole {
+            community: id.clone(),
+            role: role.clone(),
+        })
+        .await;
+    let actions: Vec<ModeratorAction> = alice
+        .log(&id, None, 50)
+        .await
+        .0
+        .into_iter()
+        .map(|e| e.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ModeratorAction::RoleDeleted {
+                role: "Painters".into()
+            },
+            ModeratorAction::RoleChanged {
+                role: "Painters".into()
+            },
+            ModeratorAction::RoleChanged {
+                role: "Artists".into()
+            },
+            ModeratorAction::RoleCreated {
+                role: "Artists".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_people_allowed_to_see_the_servers_version_get_it() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    assert_eq!(alice.version().await, "", "not in any community yet");
+    let id = alices_community(&server, &alice).await.summary.id;
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(alice.version().await, version);
+
+    let bob = App::new(&server).await;
+    join(&bob, &invite_code(&alice, &id, None).await).await;
+    assert_eq!(bob.version().await, "", "a member");
+    alice.give(&id, &bob, &["moderators"]).await;
+    assert_eq!(bob.version().await, "", "a moderator");
+    let keepers = alice
+        .role(&id, "Keepers", &[Permission::SeeServerVersion])
+        .await;
+    alice.give(&id, &bob, &[&keepers]).await;
+    assert_eq!(bob.version().await, version, "given it");
+    alice.give(&id, &bob, &[]).await;
+    assert_eq!(bob.version().await, "", "taken away");
+    let managers = alice
+        .role(&id, "Managers", &[Permission::ManageCommunity])
+        .await;
+    alice.give(&id, &bob, &[&managers]).await;
+    assert_eq!(bob.version().await, version, "may do everything");
+
+    // The same when signing in, and nothing before it.
+    let again = App::connect(
+        &server,
+        RecoveryWords::generate().identity(),
+        DeviceKey::generate(),
+    )
+    .await;
+    assert_eq!(again.version().await, "");
+    let hello = Req::Hello {
+        cert: alice.cert.clone(),
+    };
+    match alice.ok(hello).await {
+        Res::Welcome { server, .. } => assert_eq!(server.version, version),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_owner_deletes_a_community_for_everyone() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let doomed = alices_community(&server, &alice).await;
+    let kept = alices_community(&server, &alice).await;
+    let (id, channel) = (doomed.summary.id.clone(), general(&doomed));
+    let bob = App::new(&server).await;
+    let code = invite_code(&alice, &id, None).await;
+    join(&bob, &code).await;
+    join(&bob, &invite_code(&alice, &kept.summary.id, None).await).await;
+    alice.give(&id, &bob, &["moderators"]).await;
+
+    let file = match bob.upload(&channel, "notes.png", b"hello").await {
+        Res::Uploaded { file } => file.id,
+        other => panic!("{other:?}"),
+    };
+    bob.ok(Req::Send {
+        channel: channel.clone(),
+        text: "Read this".into(),
+        nonce: "n1".into(),
+        reply_to: None,
+        files: vec![file.clone()],
+        mentions: vec![],
+    })
+    .await;
+    alice
+        .set_picture(&id, PictureKind::Picture, "image/png", &[1, 2, 3])
+        .await;
+    let picture = match bob
+        .ok(Req::Community {
+            community: id.clone(),
+        })
+        .await
+    {
+        Res::Community { community } => community.summary.picture.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(server.files.has(&file) && server.files.has(&picture));
+    let latest = server.db.latest_event().await.unwrap();
+    let mut live = bob.subscribe(latest).await;
+
+    let delete = Req::DeleteCommunity {
+        community: id.clone(),
+    };
+    bob.refused(delete.clone(), Code::NotAllowed).await;
+    alice.ok(delete.clone()).await;
+
+    let event = next_event(&mut live).await;
+    assert_eq!(
+        (event.community.as_str(), event.event),
+        (id.as_str(), EventKind::CommunityDeleted)
+    );
+    // For apps from before communities could be deleted.
+    assert!(
+        matches!(next_event(&mut live).await.event, EventKind::MemberLeft { identity } if identity == bob.id())
+    );
+    // The other community carries on, on the same stream.
+    send(&alice, &general(&kept), "Still here", "n2").await;
+    let event = next_event(&mut live).await;
+    assert_eq!(event.community, kept.summary.id);
+    assert!(event.id > latest, "numbers never go back");
+
+    for req in [
+        Req::Community {
+            community: id.clone(),
+        },
+        Req::Messages {
+            channel: channel.clone(),
+            before: None,
+            limit: 10,
+        },
+        Req::Join { code },
+        delete,
+    ] {
+        alice.refused(req, Code::NotFound).await;
+    }
+    for app in [&alice, &bob] {
+        match app.ok(Req::MyCommunities).await {
+            Res::Communities { communities } => {
+                let ids: Vec<&str> = communities.iter().map(|c| c.id.as_str()).collect();
+                assert_eq!(ids, [kept.summary.id.as_str()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!server.files.has(&file) && !server.files.has(&picture));
+    assert_eq!(server.files_swept().await, 0, "nothing was left behind");
+    let left = server
+        .db
+        .events_after(0, std::slice::from_ref(&id), 100)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1, "only that it was deleted: {left:?}");
 }

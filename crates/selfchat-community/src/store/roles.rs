@@ -4,11 +4,13 @@
 use std::collections::BTreeSet;
 
 use selfchat_proto::community::{
-    limits, Category, Channel, CommunityErrorCode as Code, CommunityRole, EventKind, LiveEvent,
-    OverrideTarget, Permission, PermissionOverride, Report, EVERYONE, ROLE_COLORS,
+    limits, valid_role_color, Category, Channel, CommunityErrorCode as Code, CommunityRole,
+    EventKind, LiveEvent, ModeratorAction, OverrideTarget, Permission, PermissionOverride, Report,
+    EVERYONE,
 };
 use sqlx::{Acquire, AnyConnection};
 
+use super::moderation::log;
 use super::{
     channel_from, clean_name, clean_topic, lock_community, new_id, one_member_in, record, refuse,
     role_in, sql, ChannelRow, Outcome, CHANNEL_COLUMNS,
@@ -20,12 +22,18 @@ use crate::now;
 /// Whether someone's online, to fill in members in events.
 pub type Online<'a> = &'a (dyn Fn(&str) -> bool + Sync);
 
-/// A role colour from [`ROLE_COLORS`]; none or `""` for no colour.
+/// A role's colour ([`valid_role_color`]); none or `""` for no colour.
 fn clean_color(color: Option<&str>) -> Outcome<Option<String>> {
     match color.map(str::trim) {
         None | Some("") => Ok(None),
-        Some(c) if ROLE_COLORS.contains(&c) => Ok(Some(c.to_string())),
-        Some(_) => refuse(Code::Invalid, "That isn't one of the role colours."),
+        Some(c) => {
+            let c = c.to_ascii_lowercase();
+            if valid_role_color(&c) {
+                Ok(Some(c))
+            } else {
+                refuse(Code::Invalid, "That isn't a colour a role can have.")
+            }
+        }
     }
 }
 
@@ -210,6 +218,10 @@ impl Db {
             .bind(serde_json::to_string(&role.permissions)?)
             .execute(&mut *conn)
             .await?;
+        let action = ModeratorAction::RoleCreated {
+            role: role.name.clone(),
+        };
+        log(conn, community, by, action).await?;
         let event = roles_changed(conn, community).await?;
         tx.commit().await?;
         Ok((role, event))
@@ -242,7 +254,8 @@ impl Db {
             "You can't change roles here.",
         )
         .await?;
-        let mut updated = role_of(&me, role)?.clone();
+        let was = role_of(&me, role)?;
+        let mut updated = was.clone();
         below(&me, &updated)?;
         if role == EVERYONE
             && (name.is_some()
@@ -282,6 +295,12 @@ impl Db {
             .bind(role)
             .execute(&mut *conn)
             .await?;
+        if updated != *was {
+            let action = ModeratorAction::RoleChanged {
+                role: updated.name.clone(),
+            };
+            log(conn, community, by, action).await?;
+        }
         let mut events = vec![roles_changed(conn, community).await?];
         // What a role lets people do decides whether they're shown as
         // moderators to apps from before roles.
@@ -319,6 +338,10 @@ impl Db {
         let found = role_of(&me, role)?;
         below(&me, found)?;
         let who = holders(conn, community, role).await?;
+        let action = ModeratorAction::RoleDeleted {
+            role: found.name.clone(),
+        };
+        log(conn, community, by, action).await?;
         sqlx::query("DELETE FROM member_roles WHERE community = $1 AND role = $2")
             .bind(community)
             .bind(role)
@@ -442,6 +465,21 @@ impl Db {
                 .bind(*added)
                 .execute(&mut *conn)
                 .await?;
+        }
+        let named = |ids: Vec<&&str>| -> Vec<String> {
+            let name = |id: &&str| me.all.iter().find(|r| r.id == *id).map(|r| r.name.clone());
+            ids.into_iter().filter_map(name).collect()
+        };
+        let added = named(wanted.difference(&had).collect());
+        let removed = named(had.difference(&wanted).collect());
+        if !added.is_empty() || !removed.is_empty() {
+            let action = ModeratorAction::RolesGiven {
+                identity: identity.into(),
+                name: String::new(),
+                added,
+                removed,
+            };
+            log(conn, community, by, action).await?;
         }
         let mut events = members_changed(conn, community, &[identity.to_string()], online).await?;
         tx.commit().await?;
@@ -905,7 +943,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             refused(
-                db.create_role(&community, OWNER, "Odd", Some("#ff0000"), &[])
+                db.create_role(&community, OWNER, "Odd", Some("reddish"), &[])
                     .await
             ),
             Code::Invalid

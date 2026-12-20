@@ -148,6 +148,10 @@ communities have voice channels instead.
 | **channel** | A place to talk inside a community, the word most people already know. **Voice channel** for voice. | `Channel` | room, chat (for a channel) |
 | **category** | A heading in a community's channel list that groups channels and voice channels; it can be folded. | `Category` | section, folder, group |
 | **role**, **member**, **moderator**, **owner** | People and permissions in a community. Moderators can also delete messages in a group. | same words | admin (use owner or moderator), mod |
+| **community picture**, **community banner** | The square picture beside a community's name, and the wide one above its channels. "Picture" and "Banner" on its own settings page. | `picture`, `banner`, `PictureKind` | icon, logo, cover, avatar (on screen) |
+| **ban**, **lift a ban** | Removing someone from a community so they can't join again, and letting them join again. **Bans** lists them. Only for communities. | `Ban`, `Unban`, `bans` | block (that's for people you know), blacklist, unban (on screen) |
+| **moderator log** | What moderators did in a community, newest first: who removed, banned or deleted what, and when. | `ModeratorLog`, `LogEntry`, `moderator_log` | audit log, activity, history |
+| **delete a community** | The owner removing it and everything in it, for everyone, for good. Leaving is something else. | `delete_community` | close, disband, remove, destroy |
 | **owner link** | The link `selfchat-community owner-link` shows (or the server prints in its logs on first start) to paste into the app. Whoever opens it first creates a community on that server and becomes its owner. It works once, for an hour. | `OwnerLink`; the secret in it is the **owner token** (docs and code only) | setup link, admin link, claim link, invite (that's for joining) |
 
 ## Mailboxes

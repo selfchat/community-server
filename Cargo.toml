@@ -11,7 +11,7 @@ repository = "https://github.com/selfchat/community-server"
 
 [workspace.dependencies]
 # The shared protocol, from selfchat/proto by tag (see CONTRIBUTING.md).
-selfchat-proto = { git = "https://github.com/selfchat/proto", tag = "v0.41.0" }
+selfchat-proto = { git = "https://github.com/selfchat/proto", rev = "f7a2ab3b335e076fbb8217dc0383ca914d56cc0a" }
 
 anyhow = "1"
 base64 = "0.22"
