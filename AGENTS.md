@@ -39,7 +39,7 @@ the two differ, this file wins for agents.
   done (an app issue that needs server work, or the other way round), mark
   it "blocked by" that issue with GitHub's issue dependencies.
 - **Don't merge pull requests.** A person merges them by hand (in selfchat/client,
-  merging also publishes a release). Push your commits, make sure CI passes,
+  merging also tags a version). Push your commits, make sure CI passes,
   fix failures on the branch, and say the pull request is ready.
 - Exception: a `selfchat-proto` change needs its own selfchat/proto pull
   request first, then a tag. The pull requests in the repositories that use
