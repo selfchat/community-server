@@ -43,7 +43,7 @@ code that needs it.
 | **the app** | selfchat on a computer or phone. Its repository is selfchat/client; that's a repository name only. | the client, the desktop client |
 | **selfchat-server** | The mailbox server program: one binary and one Docker image (`ghcr.io/selfchat/server`), from selfchat/mailbox-server. | the node, the backend, the daemon |
 | **selfchat-community** | The community server program: its own binary and Docker image (`ghcr.io/selfchat/community`), from selfchat/community-server. Run it beside a mailbox server for both. | community mode, the community backend |
-| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` (downloads in selfchat/client-releases), and `server-v0.13.0` in selfchat/mailbox-server-releases. | v0.2.1 in prose, server 0.13 |
+| **selfchat 0.2.1**, **selfchat-server 0.13.0** | Versions: the name, a space, the number. Tags are `v0.2.1` and `v0.13.0`, with downloads on each repository's own releases page. | v0.2.1 in prose, server 0.13 |
 
 ## People and accounts
 

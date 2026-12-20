@@ -1,8 +1,6 @@
 # Working on selfchat
 
-These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community-server** (the community server) and **selfchat/gif-relay** (the GIF relay), and
-**selfchat/client-releases** and **selfchat/mailbox-server-releases**, which build
-the public downloads.
+These rules apply to every selfchat repository: **selfchat/client** (the app), **selfchat/proto** (the protocol), **selfchat/mailbox-server** (the mailbox server and the push relay), **selfchat/community-server** (the community server) and **selfchat/gif-relay** (the GIF relay).
 
 ## Picking up work
 
@@ -93,15 +91,20 @@ While both sides change together, use a path dependency locally, such as
 - Desktop app: **merging a pull request into `main` in selfchat/client
   releases it.** The version goes up one patch (label the pull request
   `release:minor` or `release:major` for more, or `no-release` to skip),
-  `main` is tagged, and the build in selfchat/client-releases publishes the
-  installers, the signed update feed and the release notes.
+  `main` is tagged, and the build (`.github/workflows/build.yml`) publishes
+  the installers, the signed update feed and the release notes on
+  selfchat/client's releases page.
+- Servers: a `vX.Y.Z` tag in selfchat/mailbox-server or
+  selfchat/community-server publishes that version on the repository's
+  own releases page (Linux binaries and deploy files) and as a Docker
+  image (`ghcr.io/selfchat/server`, `ghcr.io/selfchat/community`).
 - Release notes come from the pull request's `## Release notes` section:
   short bullets, in plain words, for people who use the app. Without the
   section, the pull request's title is used.
 - By hand, without a pull request: `pnpm release X.Y.Z` from an
   up-to-date `main`.
 - Test the build pipeline without publishing:
-  `gh workflow run release.yml -R selfchat/client-releases -f tag=<branch> -f publish=false`.
+  `gh workflow run build.yml -R selfchat/client -f tag=<branch> -f publish=false`.
 - Never install or uninstall selfchat builds on a machine where someone
   uses selfchat for real. Installs share one folder, so a test install
   replaces theirs. Test on CI or a spare machine.
