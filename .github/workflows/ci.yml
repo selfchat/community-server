@@ -28,6 +28,19 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
+    # Every test runs twice: on SQLite, and on PostgreSQL.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: dbtest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dbtest"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -38,5 +51,33 @@ jobs:
         with:
           # Pull requests reuse main's cache instead of uploading their own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace --locked
+      - name: Tests on SQLite
+        run: cargo test --workspace --locked
+      - name: Tests on PostgreSQL
+        env:
+          SELFCHAT_TEST_POSTGRES_URL: postgres://postgres:test@127.0.0.1:5432/dbtest
+        run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The installer for real, with the program built here: as root, as on
+      # most rented servers, then again as someone with sudo, as an update.
+      - name: Install script
+        run: |
+          set -euo pipefail
+          cargo build --locked -p selfchat-community
+          mkdir "$RUNNER_TEMP/downloads"
+          cp target/debug/selfchat-community "$RUNNER_TEMP/downloads/selfchat-community-x86_64-linux"
+          cp deploy/selfchat-community.service "$RUNNER_TEMP/downloads/"
+          (cd "$RUNNER_TEMP/downloads" && for f in *; do sha256sum "$f" > "$f.sha256"; done)
+          export SELFCHAT_DOWNLOADS="file://$RUNNER_TEMP/downloads"
+          sudo --preserve-env=SELFCHAT_DOWNLOADS sh deploy/install.sh | tee "$RUNNER_TEMP/first.txt"
+          grep -q "open this link in the selfchat app" "$RUNNER_TEMP/first.txt"
+          test "$(systemctl show -p User --value selfchat-community)" = selfchat-community
+          key=$(sudo sha256sum /var/lib/selfchat-community/server.key)
+          sh deploy/install.sh | tee "$RUNNER_TEMP/again.txt"
+          systemctl is-active selfchat-community
+          # An update keeps the key and makes no new owner link.
+          test "$key" = "$(sudo sha256sum /var/lib/selfchat-community/server.key)"
+          ! grep -q "open this link" "$RUNNER_TEMP/again.txt"
+          # A changed download is refused.
+          echo changed >> "$RUNNER_TEMP/downloads/selfchat-community-x86_64-linux"
+          ! sh deploy/install.sh

@@ -85,8 +85,24 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 ```
 
 PostgreSQL only listens on this machine (`127.0.0.1:5432`; set
-`SELFCHAT_POSTGRES_PORT` in `.env` if that's taken). Moving an existing
-SQLite server to PostgreSQL arrives later.
+`SELFCHAT_POSTGRES_PORT` in `.env` if that's taken).
+
+### Move an existing server to PostgreSQL
+
+A server that already holds communities in SQLite can move them. Put the
+password in `.env` as above, then stop the server, move, and start it again:
+
+```sh
+alias compose='docker compose -f docker-compose.yml -f docker-compose.postgres.yml'
+docker compose stop
+compose run --rm selfchat-community migrate --to postgres
+compose up -d
+```
+
+Everything moves, or nothing does if something goes wrong. People's apps and
+invite links keep working, because the server's key stays in the data
+volume, with the files people sent. The SQLite database (`community.db`) is
+left as it was; delete it once you've seen that everything is there.
 
 ## What to back up
 
