@@ -1585,7 +1585,12 @@ async fn community_emoji_are_added_shared_downloaded_and_removed() {
         other => panic!("{other:?}"),
     }
     // A plain member sees it in the community and can download its picture.
-    match bob.ok(Req::Community { community: id.clone() }).await {
+    match bob
+        .ok(Req::Community {
+            community: id.clone(),
+        })
+        .await
+    {
         Res::Community { community } => assert_eq!(community.emoji, vec![wave.clone()]),
         other => panic!("{other:?}"),
     }
@@ -1614,21 +1619,29 @@ async fn community_emoji_are_added_shared_downloaded_and_removed() {
         other => panic!("{other:?}"),
     }
     next_event(&mut live).await;
-    bob.refused(Req::RemoveEmoji { emoji: wave.id.clone() }, Code::NotAllowed)
+    bob.refused(
+        Req::RemoveEmoji {
+            emoji: wave.id.clone(),
+        },
+        Code::NotAllowed,
+    )
+    .await;
+    alice
+        .ok(Req::RemoveEmoji {
+            emoji: wave.id.clone(),
+        })
         .await;
-    alice.ok(Req::RemoveEmoji { emoji: wave.id.clone() }).await;
     match next_event(&mut live).await.event {
         EventKind::EmojiChanged { emoji } => assert!(emoji.is_empty()),
         other => panic!("{other:?}"),
     }
     assert_eq!(bob.download(&wave.file).await, Err(Code::NotFound));
-    assert!(
-        match bob.ok(Req::Info).await {
-            Res::Info { server } => server.features.contains(&"emoji".to_string())
+    assert!(match bob.ok(Req::Info).await {
+        Res::Info { server } =>
+            server.features.contains(&"emoji".to_string())
                 && server.features.contains(&"search".to_string()),
-            other => panic!("{other:?}"),
-        },
-    );
+        other => panic!("{other:?}"),
+    },);
 }
 
 #[tokio::test]
@@ -1716,10 +1729,18 @@ async fn screens_and_games_stay_in_the_voice_channel() {
     assert_eq!(recv.read_to_end(1024).await.unwrap(), bytes);
 
     let sound = selfchat_proto::community_screen::GameAudio {
-        seat: a.id, channel: &a.channel, seq: 1, opus: &[1, 2],
-    }.encode().unwrap();
+        seat: a.id,
+        channel: &a.channel,
+        seq: 1,
+        opus: &[1, 2],
+    }
+    .encode()
+    .unwrap();
     alice.conn.send_datagram(sound.clone().into()).unwrap();
-    let heard = tokio::time::timeout(WAIT, bob.conn.read_datagram()).await.unwrap().unwrap();
+    let heard = tokio::time::timeout(WAIT, bob.conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(heard.as_ref(), sound);
     // A listener cannot send audio under the live person's seat.
     bob.conn.send_datagram(sound.into()).unwrap();
@@ -1727,12 +1748,22 @@ async fn screens_and_games_stay_in_the_voice_channel() {
 
     // A valid frame for another seat or for the wrong channel must be dropped.
     for (seat, channel) in [(b.id, &a.channel), (a.id, &c.channel)] {
-        let packet = Screen { seat, channel, frame: &frame }.encode().unwrap();
+        let packet = Screen {
+            seat,
+            channel,
+            frame: &frame,
+        }
+        .encode()
+        .unwrap();
         let mut send = alice.conn.open_uni().await.unwrap();
         send.write_all(&packet).await.unwrap();
         send.finish().unwrap();
     }
-    assert!(tokio::time::timeout(Duration::from_millis(200), bob.conn.accept_uni()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), bob.conn.accept_uni())
+            .await
+            .is_err()
+    );
     carol.hears_nothing().await;
     assert!(
         tokio::time::timeout(Duration::from_millis(200), carol.conn.accept_uni())
@@ -1799,4 +1830,100 @@ async fn members_see_what_others_are_playing_until_they_disconnect() {
     let who = bob.id();
     bob.conn.close(0u32.into(), b"");
     assert_eq!(next(&mut live).await, (who, None));
+}
+
+/// Someone removed at the moment they join voice doesn't stay in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn someone_removed_while_joining_voice_is_not_left_in_it() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await.summary.id;
+    let lounge = match alice
+        .ok(Req::CreateChannel {
+            community: community.clone(),
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            category: None,
+        })
+        .await
+    {
+        Res::Channel { channel } => channel.id,
+        other => panic!("{other:?}"),
+    };
+    let code = invite_code(&alice, &community, None).await;
+    for round in 0..12 {
+        let bob = App::new(&server).await;
+        join(&bob, &code).await;
+        let joining = async {
+            for _ in 0..20 {
+                bob.ask(Req::JoinVoice {
+                    channel: lounge.clone(),
+                    muted: false,
+                    sound_off: false,
+                })
+                .await;
+            }
+        };
+        let remove = async {
+            tokio::time::sleep(Duration::from_millis(round)).await;
+            alice
+                .ok(Req::Remove {
+                    community: community.clone(),
+                    identity: bob.id(),
+                })
+                .await
+        };
+        tokio::join!(joining, remove);
+        let state = server.db.member_role(&community, &bob.id()).await;
+        assert!(state.is_err(), "removed");
+        match alice
+            .ok(Req::Community {
+                community: community.clone(),
+            })
+            .await
+        {
+            Res::Community { community } => {
+                assert!(community.voice.is_empty(), "round {round}: still in voice")
+            }
+            other => panic!("{other:?}"),
+        }
+        bob.close().await;
+    }
+}
+
+/// Apps ask for what came after the last number they saw, in all their
+/// communities: a lower number must never appear after a higher one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn event_numbers_appear_in_order_across_communities() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let mut all = vec![];
+    let mut sending = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let state = alices_community(&server, &alice).await;
+        all.push(state.summary.id.clone());
+        let (db, channel, me) = (server.db.clone(), general(&state), alice.id());
+        sending.spawn(async move {
+            for i in 0..60 {
+                db.send(&channel, &me, "hello", &format!("n{i}"), None, &[], &[])
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+    // Reads as an app catching up does, always from the last it saw.
+    let (mut last, mut seen) = (0, vec![]);
+    loop {
+        let finished = sending.try_join_next().is_none() && sending.is_empty();
+        let page = server.db.events_after(last, &all, 1_000).await.unwrap();
+        seen.extend(page.iter().map(|e| e.id));
+        last = seen.last().copied().unwrap_or(0);
+        if finished {
+            break;
+        }
+    }
+    let kept = server.db.events_after(0, &all, 10_000).await.unwrap();
+    let kept: Vec<u64> = kept.iter().map(|e| e.id).collect();
+    assert!(kept.len() >= 360);
+    assert_eq!(seen, kept, "some were skipped");
 }

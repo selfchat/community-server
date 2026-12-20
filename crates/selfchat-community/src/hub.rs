@@ -2,8 +2,9 @@
 //! subscribed connection listens to, and who's connected right now. No
 //! extra service to run.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use selfchat_proto::community::{LiveEvent, Playing};
 use selfchat_proto::community_screen::GameActivity;
@@ -13,12 +14,84 @@ use tokio::sync::broadcast;
 /// reconnects and catches up from the database).
 const BACKLOG: usize = 4096;
 
+/// How long an event waits for one numbered before it that hasn't come: it
+/// may never, if its change failed as it was saved.
+const WAIT_FOR_EARLIER: Duration = Duration::from_millis(100);
+
 pub struct Hub {
-    events: broadcast::Sender<LiveEvent>,
+    line: Arc<Line>,
     /// Open connections per signed-in identity.
     online: Mutex<HashMap<String, usize>>,
     /// The games people are playing, oldest first. Never stored.
     games: Mutex<Vec<Game>>,
+}
+
+/// Sends numbered events on in the order of their numbers. Changes made at
+/// the same moment can finish saving in one order and get here in another;
+/// an app that heard of 6 and was cut off before 5 would never ask for 5.
+struct Line {
+    events: broadcast::Sender<LiveEvent>,
+    order: Mutex<Order>,
+}
+
+#[derive(Default)]
+struct Order {
+    /// The number expected next; `None` until the server says where events
+    /// are up to, and until then they go straight on.
+    next: Option<u64>,
+    /// Events waiting for an earlier one.
+    waiting: BTreeMap<u64, LiveEvent>,
+}
+
+impl Line {
+    fn send(&self, event: LiveEvent) {
+        // No subscribers is fine.
+        let _ = self.events.send(event);
+    }
+
+    fn publish(self: &Arc<Self>, event: LiveEvent) {
+        // Number 0: passing news, like typing, that isn't kept.
+        if event.id == 0 {
+            return self.send(event);
+        }
+        let mut order = self.order.lock().expect("not poisoned");
+        let Some(next) = order.next else {
+            return self.send(event);
+        };
+        if event.id > next {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let (line, id) = (self.clone(), event.id);
+                order.waiting.insert(id, event);
+                runtime.spawn(async move {
+                    tokio::time::sleep(WAIT_FOR_EARLIER).await;
+                    line.stop_waiting(id);
+                });
+                return;
+            }
+        }
+        order.next = Some(next.max(event.id + 1));
+        self.send(event);
+        self.send_ready(&mut order);
+    }
+
+    /// Sends on every event whose turn it is.
+    fn send_ready(&self, order: &mut Order) {
+        while let Some(event) = order.next.and_then(|next| order.waiting.remove(&next)) {
+            order.next = Some(event.id + 1);
+            self.send(event);
+        }
+    }
+
+    /// Event `id` has waited long enough: it and those before it go on.
+    fn stop_waiting(&self, id: u64) {
+        let mut order = self.order.lock().expect("not poisoned");
+        while let Some(first) = order.waiting.first_entry().filter(|e| *e.key() <= id) {
+            let event = first.remove();
+            order.next = Some(event.id + 1);
+            self.send(event);
+        }
+        self.send_ready(&mut order);
+    }
 }
 
 /// A game one device said its person is playing, in one community.
@@ -36,7 +109,10 @@ pub type Change = (String, String, Option<GameActivity>);
 impl Default for Hub {
     fn default() -> Self {
         Self {
-            events: broadcast::channel(BACKLOG).0,
+            line: Arc::new(Line {
+                events: broadcast::channel(BACKLOG).0,
+                order: Mutex::default(),
+            }),
             online: Mutex::new(HashMap::new()),
             games: Mutex::new(Vec::new()),
         }
@@ -44,9 +120,14 @@ impl Default for Hub {
 }
 
 impl Hub {
+    /// Events are numbered up to `latest` so far: from now on they're sent
+    /// in the order of their numbers.
+    pub fn start_after(&self, latest: u64) {
+        self.line.order.lock().expect("not poisoned").next = Some(latest + 1);
+    }
+
     pub fn publish(&self, event: LiveEvent) {
-        // No subscribers is fine.
-        let _ = self.events.send(event);
+        self.line.publish(event);
     }
 
     pub fn publish_all(&self, events: impl IntoIterator<Item = LiveEvent>) {
@@ -56,7 +137,7 @@ impl Hub {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
-        self.events.subscribe()
+        self.line.events.subscribe()
     }
 
     /// A connection signed in. True if it's this person's first.
@@ -171,6 +252,49 @@ fn shown(games: &[Game], community: &str, identity: &str) -> Option<GameActivity
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn numbered(id: u64) -> LiveEvent {
+        LiveEvent {
+            id,
+            community: "books".into(),
+            at: 1,
+            event: selfchat_proto::community::EventKind::Unknown,
+        }
+    }
+
+    #[tokio::test]
+    async fn events_are_sent_in_the_order_of_their_numbers() {
+        let hub = Hub::default();
+        hub.start_after(4);
+        let mut heard = hub.subscribe();
+        // 6 and 7 finished saving after 5, but got here first.
+        for id in [7, 6, 0, 5, 8] {
+            hub.publish(numbered(id));
+        }
+        let mut ids = vec![];
+        for _ in 0..5 {
+            ids.push(heard.recv().await.unwrap().id);
+        }
+        assert_eq!(ids, [0, 5, 6, 7, 8], "passing news (0) doesn't wait");
+    }
+
+    #[tokio::test]
+    async fn an_event_that_never_comes_holds_the_others_up_only_briefly() {
+        let hub = Hub::default();
+        hub.start_after(4);
+        let mut heard = hub.subscribe();
+        hub.publish(numbered(7));
+        hub.publish(numbered(6));
+        for id in [6, 7] {
+            let event = tokio::time::timeout(Duration::from_secs(5), heard.recv()).await;
+            assert_eq!(event.unwrap().unwrap().id, id);
+        }
+        // If it does come after all, it's still sent on.
+        hub.publish(numbered(5));
+        hub.publish(numbered(8));
+        assert_eq!(heard.recv().await.unwrap().id, 5);
+        assert_eq!(heard.recv().await.unwrap().id, 8);
+    }
 
     #[test]
     fn online_while_any_device_is_connected() {
