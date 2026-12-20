@@ -1,0 +1,27 @@
+[Unit]
+Description=selfchat community server
+Documentation=https://github.com/selfchat/community-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=selfchat-community
+Group=selfchat-community
+Environment=SELFCHAT_DATA_DIR=/var/lib/selfchat-community
+# Your own settings, such as SELFCHAT_DATABASE_URL for PostgreSQL.
+EnvironmentFile=-/etc/selfchat-community/community.env
+ExecStart=/usr/local/bin/selfchat-community run
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the server only needs its data folder and the network.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StateDirectory=selfchat-community
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

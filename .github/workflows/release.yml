@@ -4,8 +4,8 @@ name: Release
 # repository's releases page:
 #
 # - a release with static Linux binaries (x86-64 and ARM64) and the
-#   docker-compose files, with the Docker guide (docs/docker.md) and the
-#   changes as its notes;
+#   docker-compose files, the install script and its systemd service, with
+#   the Docker guide (docs/docker.md) and the changes as its notes;
 # - the multi-arch Docker image ghcr.io/selfchat/community:vX.Y.Z, and
 #   :latest for the newest version. The app's Create a community › Your
 #   own server commands use :latest.
@@ -113,6 +113,9 @@ jobs:
       - name: Gather the deploy files
         run: |
           cp deploy/docker-compose.yml deploy/docker-compose.postgres.yml out/
+          cp deploy/install.sh deploy/selfchat-community.service out/
+          # install.sh checks what it downloads against these.
+          (cd out && for f in install.sh selfchat-community.service; do sha256sum "$f" > "$f.sha256"; done)
           ls -l out
       - name: Create the release
         env:

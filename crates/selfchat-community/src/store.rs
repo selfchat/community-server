@@ -139,10 +139,24 @@ fn sql(text: String) -> AssertSqlSafe<String> {
     AssertSqlSafe(text)
 }
 
+/// The PostgreSQL lock held from numbering an event to saving it.
+const EVENTS_LOCK: i64 = 0x73656c66_65766e74;
+
 /// Records a change and returns it as the live event to send.
 async fn record(conn: &mut AnyConnection, community: &str, event: EventKind) -> Outcome<LiveEvent> {
     let at = now_ms();
     let body = serde_json::to_string(&event)?;
+    // Apps catch up with every event after the last number they saw, in all
+    // their communities, so numbers must appear in order across the server.
+    // SQLite has one writer. In PostgreSQL, changes to two communities could
+    // save 6 before 5: from here until they're saved, they go one by one.
+    // Always taken after the communities' own locks.
+    if conn.backend_name() == "PostgreSQL" {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)::text")
+            .bind(EVENTS_LOCK)
+            .execute(&mut *conn)
+            .await?;
+    }
     let (id,): (i64,) =
         sqlx::query_as("INSERT INTO events (community, at, body) VALUES ($1, $2, $3) RETURNING id")
             .bind(community)

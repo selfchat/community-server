@@ -790,6 +790,13 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 },
             )?;
             hub.publish_all(joined.events);
+            // They may have left, been removed, or the channel deleted,
+            // between the check above and taking the seat: then nothing
+            // else would take them out again.
+            if let Err(refused) = db.voice_channel_for(&channel, me).await {
+                hub.publish_all(server.voice.leave(&session.conn));
+                return Err(refused);
+            }
             Res::Voice {
                 channel,
                 you: joined.you,
@@ -861,6 +868,10 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 ));
             }
             hub.publish_all(server.voice.move_to(&community, &identity, &channel, me)?);
+            // As when joining: the channel may be gone by now.
+            if db.voice_channel_for(&channel, &identity).await.is_err() {
+                hub.publish_all(server.voice.disconnect(&community, &identity, me).ok());
+            }
             Res::Ok
         }
         Req::DisconnectFromVoice {

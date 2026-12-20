@@ -37,7 +37,8 @@ deploy files on the
 and the Docker image `ghcr.io/selfchat/community`
 (`.github/workflows/release.yml`).
 
-To run one with Docker, see [docs/docker.md](docs/docker.md).
+To run one with Docker, see [docs/docker.md](docs/docker.md). Without Docker,
+see [docs/install.md](docs/install.md).
 
 ## Working on it
 

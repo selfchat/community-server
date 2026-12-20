@@ -132,6 +132,11 @@ impl CommunityEndpoint {
         let id = id_string(&endpoint.id());
         let db = server.db.clone();
         db.set_meta(meta::SERVER_ID, &id).await?;
+        // Before anyone connects, so live events are sent in order.
+        let latest = db.latest_event().await;
+        server
+            .hub
+            .start_after(latest.map_err(|e| anyhow::anyhow!("couldn't read the events: {e:?}"))?);
         let port = endpoint
             .bound_sockets()
             .first()
