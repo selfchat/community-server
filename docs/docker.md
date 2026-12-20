@@ -15,8 +15,8 @@ and groups never go through a community server.
 
 ## 1. Start it
 
-Download `docker-compose.yml` from the newest release on
-[selfchat/community-server-releases](https://github.com/selfchat/community-server-releases/releases),
+Download `docker-compose.yml` from the newest release on the
+[releases page](https://github.com/selfchat/community-server/releases/latest),
 then, in the same folder:
 
 ```sh

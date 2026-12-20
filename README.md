@@ -32,10 +32,10 @@ selfchat-community status       # what it holds
 ```
 
 Pushing a `v*` tag publishes a release: the static Linux binaries and the
-Docker image `ghcr.io/selfchat/community` are built and published by
-[selfchat/community-server-releases](https://github.com/selfchat/community-server-releases),
-as `community-vX.Y.Z` releases (`.github/workflows/release.yml` pushes the
-tag there).
+deploy files on the
+[releases page](https://github.com/selfchat/community-server/releases/latest),
+and the Docker image `ghcr.io/selfchat/community`
+(`.github/workflows/release.yml`).
 
 To run one with Docker, see [docs/docker.md](docs/docker.md).
 
@@ -75,7 +75,6 @@ Please don't open an issue: report it privately from the
 | [community-server](https://github.com/selfchat/community-server) | The community server (you are here) |
 | [gif-relay](https://github.com/selfchat/gif-relay) | The GIF relay |
 | [website](https://github.com/selfchat/website) | The landing page and guides |
-| [client-releases](https://github.com/selfchat/client-releases), [mailbox-server-releases](https://github.com/selfchat/mailbox-server-releases), [community-server-releases](https://github.com/selfchat/community-server-releases) | Downloads, built from the source by GitHub Actions |
 
 ## Licence
 

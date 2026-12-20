@@ -1,33 +1,189 @@
 name: Release
 
-# A v* tag makes a GitHub release here, and publishes the community server
-# through selfchat/community-server-releases (public): its static Linux binaries
-# and the Docker image ghcr.io/selfchat/community, which the app's Create a
-# community › Your own server commands use.
+# A vX.Y.Z tag publishes that version of selfchat-community on this
+# repository's releases page:
+#
+# - a release with static Linux binaries (x86-64 and ARM64) and the
+#   docker-compose files, with the Docker guide (docs/docker.md) and the
+#   changes as its notes;
+# - the multi-arch Docker image ghcr.io/selfchat/community:vX.Y.Z, and
+#   :latest for the newest version. The app's Create a community › Your
+#   own server commands use :latest.
+#
+# To publish an existing version again by hand: run this workflow with the
+# tag. To check the build without publishing anything, run it on a branch
+# with no tag.
+#
+# Releases up to 0.6.0 were published in selfchat/community-server-releases
+# (now archived) as community-vX.Y.Z.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish, e.g. v0.6.0. Empty: only build this branch, publishing nothing (a test)"
+        required: false
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
-# The release runs on GitHub's runners (RELEASE_RUNNER, ubuntu-latest by
-# default). If GitHub can't run it at all (an outage, a billing hold), it
-# runs again on our own runner (RELEASE_FALLBACK_RUNNER). A release that
-# started and then failed isn't run twice.
 jobs:
-  github:
-    uses: ./.github/workflows/release-steps.yml
-    with:
-      runner: ${{ vars.RELEASE_RUNNER || '"ubuntu-latest"' }}
-    secrets:
-      COMMUNITY_RELEASES_DEPLOY_KEY: ${{ secrets.COMMUNITY_RELEASES_DEPLOY_KEY }}
+  version:
+    name: Which version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      ref: ${{ steps.v.outputs.ref }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - id: v
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Test build of $GITHUB_REF_NAME: nothing is published."
+            exit 0
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a tag like v0.6.0, got $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
-  fallback:
-    needs: github
-    if: ${{ always() && needs.github.result == 'failure' && needs.github.outputs.started != 'true' }}
-    uses: ./.github/workflows/release-steps.yml
-    with:
-      runner: ${{ vars.RELEASE_FALLBACK_RUNNER || '["self-hosted","ARM64"]' }}
-    secrets:
-      COMMUNITY_RELEASES_DEPLOY_KEY: ${{ secrets.COMMUNITY_RELEASES_DEPLOY_KEY }}
+  # Static Linux binaries: musl, so they run on any distro, a Raspberry Pi
+  # or a NAS, whatever its C library. selfchat-proto is public: cargo
+  # fetches it over https with no key.
+  binaries:
+    name: Linux ${{ matrix.arch }} binary
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release -p selfchat-community --locked --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Name and checksum it
+        run: |
+          mkdir out
+          cp target/${{ matrix.arch }}-unknown-linux-musl/release/selfchat-community out/selfchat-community-${{ matrix.arch }}-linux
+          cd out && sha256sum selfchat-community-${{ matrix.arch }}-linux > selfchat-community-${{ matrix.arch }}-linux.sha256
+      - name: Check it runs
+        if: matrix.arch == 'x86_64'
+        run: out/selfchat-community-x86_64-linux --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: selfchat-community-${{ matrix.arch }}-linux
+          path: out/*
+
+  publish:
+    name: Publish
+    needs: [version, binaries]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: out
+          merge-multiple: true
+      - name: Gather the deploy files
+        run: |
+          cp deploy/docker-compose.yml deploy/docker-compose.postgres.yml out/
+          ls -l out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            # The Docker guide, then the changes since the last release.
+            gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "selfchat-community ${TAG#v}" \
+              --notes-file docs/docker.md --generate-notes
+          fi
+
+  # Multi-arch image from the same binaries. A test build makes it without
+  # pushing.
+  docker:
+    name: Docker image
+    # After the release, so the :latest check sees it.
+    needs: [version, binaries, publish]
+    if: always() && needs.binaries.result == 'success' && (needs.publish.result == 'success' || needs.version.outputs.publish != 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: deploy/bin
+          merge-multiple: true
+      - name: Image tags
+        id: tags
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            echo "tags=ghcr.io/selfchat/community:test" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tags="ghcr.io/selfchat/community:$TAG"
+          # :latest only for the newest v* tag, so publishing an older
+          # version again doesn't move it back.
+          newest=$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY" 'v*' \
+            | sed 's|.*refs/tags/||' | sort -V | tail -n 1)
+          if [ "$newest" = "$TAG" ]; then
+            tags="$tags,ghcr.io/selfchat/community:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "Publishing $tags"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        if: needs.version.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: deploy
+          file: deploy/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.version.outputs.publish == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=selfchat community server
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
