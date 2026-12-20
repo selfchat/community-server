@@ -9,7 +9,7 @@ use rand::RngCore;
 use selfchat_proto::community::{
     limits, Category, Channel, ChannelKind, CommunityErrorCode as Code, CommunityFile,
     CommunityState, CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory,
-    LiveEvent, Member, Message, Permission, Pinned, Reaction, Role,
+    LiveEvent, Member, Message, ModeratorAction, Permission, Pinned, Reaction, Role,
 };
 use selfchat_proto::identity::IdentityId;
 use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
@@ -17,6 +17,8 @@ use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 use crate::access::{self, need, require, At};
 
 mod emoji;
+mod moderation;
+mod pictures;
 mod roles;
 mod search;
 use crate::db::{meta, Db};
@@ -687,25 +689,8 @@ impl Db {
     }
 
     pub async fn summary(&self, community: &str) -> Outcome<CommunitySummary> {
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("SELECT id, name, description FROM communities WHERE id = $1")
-                .bind(community)
-                .fetch_optional(self.pool())
-                .await?;
-        let Some((id, name, description)) = row else {
-            return refuse(Code::NotFound, "There's no such community.");
-        };
-        let (members,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM members WHERE community = $1")
-                .bind(community)
-                .fetch_one(self.pool())
-                .await?;
-        Ok(CommunitySummary {
-            id,
-            name,
-            description,
-            members: members as u32,
-        })
+        let mut conn = self.pool().acquire().await?;
+        summary_in(&mut conn, community).await
     }
 
     pub async fn my_communities(&self, identity: &str) -> Outcome<Vec<CommunitySummary>> {
@@ -790,7 +775,7 @@ impl Db {
         })
     }
 
-    /// Change a community's name or description. Owner only.
+    /// Changes a community's name or description.
     pub async fn update_community(
         &self,
         community: &str,
@@ -1093,12 +1078,26 @@ impl Db {
             }
         }
         if ban {
-            sqlx::query("INSERT INTO bans (community, identity, banned_at) VALUES ($1, $2, $3) ON CONFLICT (community, identity) DO NOTHING")
+            let banned = sqlx::query("INSERT INTO bans (community, identity, banned_at, banned_by) VALUES ($1, $2, $3, $4) ON CONFLICT (community, identity) DO NOTHING")
                 .bind(community)
                 .bind(identity)
                 .bind(now())
+                .bind(by)
                 .execute(&mut *conn)
                 .await?;
+            if banned.rows_affected() == 1 {
+                let action = ModeratorAction::MemberBanned {
+                    identity: identity.into(),
+                    name: String::new(),
+                };
+                moderation::log(conn, community, by, action).await?;
+            }
+        } else if their_role.is_some() {
+            let action = ModeratorAction::MemberRemoved {
+                identity: identity.into(),
+                name: String::new(),
+            };
+            moderation::log(conn, community, by, action).await?;
         }
         let event = if their_role.is_none() {
             None
@@ -1119,14 +1118,21 @@ impl Db {
             by,
             At::Community,
             Permission::BanMembers,
-            "You can't unban people here.",
+            "You can't lift bans here.",
         )
         .await?;
-        sqlx::query("DELETE FROM bans WHERE community = $1 AND identity = $2")
+        let lifted = sqlx::query("DELETE FROM bans WHERE community = $1 AND identity = $2")
             .bind(community)
             .bind(identity)
             .execute(&mut *conn)
             .await?;
+        if lifted.rows_affected() == 1 {
+            let action = ModeratorAction::MemberUnbanned {
+                identity: identity.into(),
+                name: String::new(),
+            };
+            moderation::log(conn, community, by, action).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -1922,6 +1928,9 @@ impl Db {
         if let Some(file) = self.emoji_file_for(id, by).await? {
             return Ok(file);
         }
+        if let Some(file) = self.picture_file_for(id, by).await? {
+            return Ok(file);
+        }
         let row: Option<OwnedFileRow> = sqlx::query_as(sql(format!(
             "SELECT {FILE_COLUMNS}, community, message, uploader FROM files WHERE id = $1"
         )))
@@ -1970,14 +1979,14 @@ impl Db {
         Ok(ids.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Whether a file is still kept (in a message, waiting for one, or an
-    /// emoji's picture).
+    /// Whether a file is still kept (in a message, waiting for one, an
+    /// emoji's picture, or a community's picture or banner).
     pub async fn file_exists(&self, id: &str) -> Outcome<bool> {
         let row: Option<(String,)> = sqlx::query_as("SELECT id FROM files WHERE id = $1")
             .bind(id)
             .fetch_optional(self.pool())
             .await?;
-        Ok(row.is_some() || self.is_emoji_file(id).await?)
+        Ok(row.is_some() || self.is_emoji_file(id).await? || self.is_picture_file(id).await?)
     }
 
     async fn message(&self, id: &str) -> Outcome<Message> {
@@ -2268,6 +2277,14 @@ impl Db {
             .bind(id)
             .execute(&mut *conn)
             .await?;
+        if author != by {
+            let action = ModeratorAction::MessageDeleted {
+                identity: author,
+                name: String::new(),
+                channel: Some(message.channel.clone()),
+            };
+            moderation::log(conn, &community, by, action).await?;
+        }
         let event = record(
             conn,
             &community,
@@ -2563,20 +2580,26 @@ async fn layout_in(conn: &mut AnyConnection, community: &str) -> Outcome<Layout>
 }
 
 async fn summary_in(conn: &mut AnyConnection, community: &str) -> Outcome<CommunitySummary> {
-    let (id, name, description): (String, String, String) =
+    let row: Option<(String, String, String)> =
         sqlx::query_as("SELECT id, name, description FROM communities WHERE id = $1")
             .bind(community)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
+    let Some((id, name, description)) = row else {
+        return refuse(Code::NotFound, "There's no such community.");
+    };
     let (members,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM members WHERE community = $1")
         .bind(community)
         .fetch_one(&mut *conn)
         .await?;
+    let (picture, banner) = pictures::pictures_in(conn, community).await?;
     Ok(CommunitySummary {
         id,
         name,
         description,
         members: members as u32,
+        picture,
+        banner,
     })
 }
 

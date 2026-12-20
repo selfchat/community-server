@@ -443,6 +443,7 @@ impl Voice {
                     EventKind::MemberLeft { identity } => {
                         s.community == e.community && &s.member.identity == identity
                     }
+                    EventKind::CommunityDeleted => s.community == e.community,
                     _ => false,
                 })
                 .map(|(k, _)| *k)
