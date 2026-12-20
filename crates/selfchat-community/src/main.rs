@@ -3,6 +3,7 @@
 //!   selfchat-community run          start the server (the default)
 //!   selfchat-community owner-link   a link to create a community and own it
 //!   selfchat-community status       what the server holds
+//!   selfchat-community migrate --to postgres   move from SQLite to PostgreSQL
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
-use selfchat_community::db::{meta, Db};
+use selfchat_community::db::{meta, Db, SQLITE_FILE};
 use selfchat_community::endpoint::{id_string, CommunityEndpoint, EndpointConfig, DEFAULT_PORT};
 use selfchat_community::files::Files;
 use selfchat_community::key;
@@ -60,6 +61,18 @@ enum Command {
     OwnerLink,
     /// Show what this community server holds.
     Status,
+    /// Move this server's communities from SQLite to the PostgreSQL database
+    /// in SELFCHAT_DATABASE_URL. Stop the server first.
+    Migrate {
+        /// Where to.
+        #[arg(long)]
+        to: MoveTo,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum MoveTo {
+    Postgres,
 }
 
 #[derive(clap::Args)]
@@ -119,6 +132,9 @@ async fn main() -> Result<()> {
         Command::Run(args) => run(&cli, args).await,
         Command::OwnerLink => owner_link(&cli).await,
         Command::Status => status(&cli).await,
+        Command::Migrate {
+            to: MoveTo::Postgres,
+        } => migrate(&cli).await,
     }
 }
 
@@ -215,6 +231,37 @@ async fn print_owner_link(db: &Db, server: String, relay: Option<String>) -> Res
     println!("{qr}");
     println!("Or paste this link:\n  {link}\n");
     println!("It works once, for the next hour. Run `selfchat-community owner-link` for another.");
+    Ok(())
+}
+
+async fn migrate(cli: &Cli) -> Result<()> {
+    let file = cli.data_dir.join(SQLITE_FILE);
+    anyhow::ensure!(
+        file.exists(),
+        "there's no SQLite database to move at {}",
+        file.display()
+    );
+    let url = cli
+        .database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .context(
+            "put the PostgreSQL database's address in SELFCHAT_DATABASE_URL (postgres://…) first",
+        )?;
+    let old = Db::open(None, &cli.data_dir).await?;
+    let new = Db::open(Some(url), &cli.data_dir).await?;
+    println!("Moving {} to PostgreSQL…", file.display());
+    let rows = selfchat_community::migrate::to_postgres(&old, &new).await?;
+    let (communities, members) = new
+        .counts()
+        .await
+        .map_err(|_| anyhow::anyhow!("moved, but couldn't count the communities"))?;
+    old.close().await;
+    new.close().await;
+    println!("Done: {communities} communities with {members} people in them ({rows} rows).");
+    println!("Start the server with SELFCHAT_DATABASE_URL set from now on. Keep the data folder: it holds the server's key and the files people sent.");
+    println!("The SQLite database is unchanged. Delete it once you've seen everything is there.");
     Ok(())
 }
 

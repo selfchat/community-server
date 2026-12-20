@@ -36,6 +36,7 @@ pub mod endpoint;
 pub mod files;
 pub mod hub;
 pub mod key;
+pub mod migrate;
 pub mod serve;
 pub mod store;
 pub mod voice;
