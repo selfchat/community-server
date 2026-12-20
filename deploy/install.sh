@@ -99,7 +99,7 @@ say "Keep a copy of $DATA somewhere safe: it holds the server's key and its comm
 if [ -n "$FIRST" ]; then
   # A moment to reach a relay, so the link says how to get here quickly.
   tries=0
-  while [ "$tries" -lt 15 ] && as_server "$PREFIX/$NAME" --data-dir "$DATA" status | grep -q '^Relay: none'; do
+  while [ "$tries" -lt 15 ] && as_server "$PREFIX/$NAME" --data-dir "$DATA" status | grep '^Relay: none' >/dev/null; do
     tries=$((tries + 1))
     sleep 1
   done
