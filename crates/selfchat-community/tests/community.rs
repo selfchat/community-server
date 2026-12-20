@@ -1746,30 +1746,105 @@ async fn screens_and_games_stay_in_the_voice_channel() {
     bob.conn.send_datagram(sound.into()).unwrap();
     alice.hears_nothing().await;
 
-    // The codecs Bob can play reach Alice, under Bob's seat only.
+    // Bob's camera and the codecs he can play reach Alice, under his seat
+    // only, and come back to him.
     use selfchat_proto::call::VideoCodec;
-    use selfchat_proto::community_screen::ChannelCodecs;
-    let codecs = |seat: u32, channel: &str| {
+    use selfchat_proto::community_screen::{ChannelKeyframe, ChannelVideo};
+    let video = |seat: u32, channel: &str, camera: bool| {
         let codecs = vec![VideoCodec::H264, VideoCodec::Av1];
-        ChannelCodecs {
+        ChannelVideo {
             seat,
             channel,
             codecs,
+            camera,
         }
         .encode()
         .unwrap()
     };
-    for wrong in [codecs(a.id, &b.channel), codecs(b.id, &c.channel)] {
+    let next = |app: &App| {
+        let conn = app.conn.clone();
+        async move {
+            tokio::time::timeout(WAIT, conn.read_datagram())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let camera = Screen {
+        seat: b.id,
+        channel: &b.channel,
+        frame: &VideoFrame {
+            track: VideoTrack::Camera,
+            keyframe: true,
+            seq: 1,
+            timestamp_us: 1,
+            width: 640,
+            height: 360,
+            codec: "vp8".into(),
+        }
+        .encode(&[4, 5])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let show = |app: &App| {
+        let (conn, frame) = (app.conn.clone(), camera.clone());
+        async move {
+            let mut send = conn.open_uni().await.unwrap();
+            send.write_all(&frame).await.unwrap();
+            send.finish().unwrap();
+        }
+    };
+    let no_video = |app: &App| {
+        let conn = app.conn.clone();
+        async move {
+            let quiet = Duration::from_millis(200);
+            assert!(tokio::time::timeout(quiet, conn.accept_uni())
+                .await
+                .is_err());
+        }
+    };
+    for wrong in [video(a.id, &b.channel, true), video(b.id, &c.channel, true)] {
         bob.conn.send_datagram(wrong.into()).unwrap();
     }
     alice.hears_nothing().await;
-    let said = codecs(b.id, &b.channel);
+    // Not while his camera is off.
+    show(&bob).await;
+    no_video(&alice).await;
+    let said = video(b.id, &b.channel, true);
     bob.conn.send_datagram(said.clone().into()).unwrap();
-    let heard = tokio::time::timeout(WAIT, alice.conn.read_datagram())
+    assert_eq!(next(&alice).await.as_ref(), said);
+    assert_eq!(next(&bob).await.as_ref(), said);
+    // Nor to an app that never said it knows cameras.
+    show(&bob).await;
+    no_video(&alice).await;
+    let knows = video(a.id, &a.channel, false);
+    alice.conn.send_datagram(knows.clone().into()).unwrap();
+    assert_eq!(next(&alice).await.as_ref(), knows);
+    assert_eq!(next(&bob).await.as_ref(), knows);
+    show(&bob).await;
+    let mut recv = tokio::time::timeout(WAIT, alice.conn.accept_uni())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(heard.as_ref(), said);
+    assert_eq!(recv.read_to_end(1024).await.unwrap(), camera);
+
+    // Alice asks for a full picture: only Bob hears, and only as herself.
+    let ask = |seat: u32| {
+        ChannelKeyframe {
+            seat,
+            channel: &a.channel,
+            of: b.id,
+            track: VideoTrack::Camera,
+        }
+        .encode()
+        .unwrap()
+    };
+    alice.conn.send_datagram(ask(c.id).into()).unwrap();
+    bob.hears_nothing().await;
+    alice.conn.send_datagram(ask(a.id).into()).unwrap();
+    assert_eq!(next(&bob).await.as_ref(), ask(a.id));
+    alice.hears_nothing().await;
 
     // A valid frame for another seat or for the wrong channel must be dropped.
     for (seat, channel) in [(b.id, &a.channel), (a.id, &c.channel)] {
