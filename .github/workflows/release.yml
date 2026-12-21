@@ -108,6 +108,8 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          # Only the binaries: a failed image build leaves its record here too.
+          pattern: selfchat-community-*-linux
           path: out
           merge-multiple: true
       - name: Gather the deploy files
@@ -149,6 +151,8 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          # Only the binaries: a failed image build leaves its record here too.
+          pattern: selfchat-community-*-linux
           path: deploy/bin
           merge-multiple: true
       - name: Image tags
