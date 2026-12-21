@@ -80,6 +80,7 @@ code that needs it.
 | **add a device** | Signing in a new device to your account. | `link` (old, see below) → `add_device` in new code | link a device, pair a device, sync a device |
 | **device code** | The 8-character code (`7KQ2-M9XD`) a new device shows while you add it. | `LinkCode` (old) → `DeviceCode` | link code, pairing code, linking code |
 | **remove a device** | Taking a device off your account. | `remove_device` | unlink, revoke, delete |
+| **device removal** | The signed note that you removed a device, which friends' apps and community servers keep so they refuse it. Docs and code only; on screen it's just removing a device. | `DeviceRemoval`, `device_removals` | revocation, blacklist, certificate revocation |
 | **device key** | A device's own key, certified by your identity key. Docs only. | `DeviceKey`, `DeviceCert` | node key, endpoint key |
 
 ## Adding friends

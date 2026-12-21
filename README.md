@@ -9,6 +9,8 @@ without. Like all of selfchat, it's free and open source.
   certificate or open port. Open UDP 7481 and apps connect straight to it
   instead of through a relay.
 - People sign in with their selfchat identity: no accounts or passwords.
+  When you remove a device, the server closes its connections and refuses
+  it until you add it again.
 - Everything a community has is stored on its server, in SQLite or
   PostgreSQL. Channel messages aren't end-to-end encrypted: whoever runs
   the server can read them, and the app says so.

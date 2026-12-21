@@ -20,19 +20,27 @@ use selfchat_proto::community::{
     CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, LogEntry,
     ModeratorAction, OverrideTarget, Permission, PictureKind, Role, EVERYONE,
 };
+use selfchat_proto::device_removal::{DeviceRemoval, MAX_DEVICE_REMOVALS};
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len, Embed};
 use selfchat_proto::identity::{DeviceCert, DeviceKey, Identity, RecoveryWords};
 
 const WAIT: Duration = Duration::from_secs(10);
 
 struct TestServer {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    url: Option<String>,
     db: Arc<Db>,
     endpoint: CommunityEndpoint,
     files: Files,
 }
 
 impl TestServer {
+    async fn restart(self) -> Self {
+        self.endpoint.shutdown().await;
+        drop(self.db);
+        start_server(self.dir, self.url, |s| s).await
+    }
+
     /// Tidies the files folder as the server does every hour.
     async fn files_swept(&self) -> usize {
         self.files.sweep(&self.db).await.unwrap()
@@ -52,6 +60,14 @@ async fn server_with(setup: impl FnOnce(Server) -> Server) -> TestServer {
         Ok(admin) => Some(fresh_postgres(&admin).await),
         Err(_) => None,
     };
+    start_server(dir, url, setup).await
+}
+
+async fn start_server(
+    dir: tempfile::TempDir,
+    url: Option<String>,
+    setup: impl FnOnce(Server) -> Server,
+) -> TestServer {
     let db = Arc::new(Db::open(url.as_deref(), dir.path()).await.unwrap());
     let cfg = EndpointConfig {
         relays: false,
@@ -72,7 +88,8 @@ async fn server_with(setup: impl FnOnce(Server) -> Server) -> TestServer {
     .unwrap();
     TestServer {
         files: Files::new(dir.path().join("files")).unwrap(),
-        _dir: dir,
+        dir,
+        url,
         db,
         endpoint,
     }
@@ -2843,4 +2860,160 @@ async fn large_link_previews_page_without_gaps_and_pins_keep_the_words() {
         assert_eq!(preview.title.as_deref(), Some("A book"));
         assert_eq!(preview.shows_media(), i < 3);
     }
+}
+
+#[tokio::test]
+async fn device_removals_must_all_be_signed_by_the_member() {
+    let server = server().await;
+    let words = RecoveryWords::generate();
+    let alice = App::connect(&server, words.identity(), DeviceKey::generate()).await;
+    let bob = App::new(&server).await;
+    let phone = App::connect(&server, words.identity(), DeviceKey::generate()).await;
+    let valid = DeviceRemoval::sign(&alice.identity, &phone.cert.device, 1);
+    let remove = |removals| Req::RemoveDevices { removals };
+    alice
+        .refused(remove(vec![valid.clone()]), Code::SignInFirst)
+        .await;
+    alice.sign_in().await;
+    alice
+        .refused(remove(vec![valid.clone()]), Code::NotAllowed)
+        .await;
+    alices_community(&server, &alice).await;
+    let other = DeviceRemoval::sign(&bob.identity, &phone.cert.device, 1);
+    let forged = DeviceRemoval {
+        identity: alice.id(),
+        ..other.clone()
+    };
+    let future = DeviceRemoval::sign(&alice.identity, &phone.cert.device, i64::MAX);
+    for bad in [other, forged, future] {
+        alice
+            .refused(remove(vec![valid.clone(), bad]), Code::Invalid)
+            .await;
+    }
+    alice
+        .refused(remove(vec![valid; MAX_DEVICE_REMOVALS + 1]), Code::Invalid)
+        .await;
+    // None of the refused batches kept even the first, valid removal.
+    phone.sign_in().await;
+}
+
+#[tokio::test]
+async fn removing_a_device_ends_voice_and_subscriptions_and_survives_a_restart() {
+    let server = server().await;
+    let words = RecoveryWords::generate();
+    let alice = App::connect(&server, words.identity(), DeviceKey::generate()).await;
+    alice.sign_in().await;
+    let Res::Info { server: info } = alice.ok(Req::Info).await else {
+        panic!()
+    };
+    assert!(info
+        .features
+        .iter()
+        .any(|feature| feature == "deviceRemovals"));
+    let community = alices_community(&server, &alice).await;
+    let Res::Channel { channel } = alice
+        .ok(Req::CreateChannel {
+            community: community.summary.id,
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            category: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    let key = DeviceKey::generate();
+    let phone = App::connect(
+        &server,
+        words.identity(),
+        DeviceKey::from_bytes(&key.to_bytes()),
+    )
+    .await;
+    phone.sign_in().await;
+    phone.join_voice(&channel.id).await;
+    let after = server.db.latest_event().await.unwrap();
+    let mut watch = alice.subscribe(after).await;
+    let mut subscription = phone.subscribe(after).await;
+    let remove = |at| DeviceRemoval::sign(&alice.identity, &key.public().encode(), at);
+    let req = || Req::RemoveDevices {
+        removals: vec![remove(5), remove(1)],
+    };
+    assert!(matches!(alice.ok(req()).await, Res::Ok));
+    tokio::time::timeout(WAIT, phone.conn.closed())
+        .await
+        .expect("phone disconnected");
+    assert!(tokio::time::timeout(WAIT, subscription.read_to_end(4096))
+        .await
+        .unwrap()
+        .is_err());
+    assert!(
+        matches!(next_voice(&mut watch).await, EventKind::VoiceLeft {identity, ..} if identity == alice.id())
+    );
+    alice.ok(req()).await;
+    alice
+        .ok(Req::RemoveDevices {
+            removals: vec![remove(2)],
+        })
+        .await;
+    let repeat = req();
+    phone.close().await;
+    alice.close().await;
+
+    let server = server.restart().await;
+    let old = words.identity().certify(&key, 5);
+    let newer = words.identity().certify(&key, 6);
+    let phone = App::connect(&server, words.identity(), key).await;
+    phone
+        .refused(Req::Hello { cert: old.clone() }, Code::BadCert)
+        .await;
+    assert!(matches!(
+        phone.ok(Req::Hello { cert: newer }).await,
+        Res::Welcome { .. }
+    ));
+    phone.refused(Req::Hello { cert: old }, Code::BadCert).await;
+    phone.ok(repeat).await;
+    phone.ok(Req::MyCommunities).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_racing_a_device_removal_cannot_stay_connected() {
+    let server = server().await;
+    let words = RecoveryWords::generate();
+    let alice = App::connect(&server, words.identity(), DeviceKey::generate()).await;
+    alice.sign_in().await;
+    alices_community(&server, &alice).await;
+    let phone = App::connect(&server, words.identity(), DeviceKey::generate()).await;
+    let removal = DeviceRemoval::sign(&alice.identity, &phone.cert.device, 1);
+    let (mut send, mut recv) = phone.conn.open_bi().await.unwrap();
+    let hello = encode_frame(&Req::Hello {
+        cert: phone.cert.clone(),
+    })
+    .unwrap();
+    let (_, result) = tokio::join!(
+        alice.ok(Req::RemoveDevices {
+            removals: vec![removal]
+        }),
+        async {
+            send.write_all(&hello).await.ok()?;
+            send.finish().ok()?;
+            recv.read_to_end(4096).await.ok()
+        }
+    );
+    // The removal won, or it found the newly registered connection and closed it.
+    if let Some(bytes) = result {
+        let answer: Res = decode_frame_body(&bytes[4..]).unwrap();
+        if matches!(
+            answer,
+            Res::Error {
+                code: Code::BadCert,
+                ..
+            }
+        ) {
+            return;
+        }
+        assert!(matches!(answer, Res::Welcome { .. }));
+    }
+    tokio::time::timeout(WAIT, phone.conn.closed())
+        .await
+        .expect("phone disconnected");
 }

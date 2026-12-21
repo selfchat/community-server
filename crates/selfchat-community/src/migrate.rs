@@ -29,6 +29,7 @@ const TABLES: &[&str] = &[
     "emoji",
     "community_pictures",
     "moderator_log",
+    "device_removals",
 ];
 
 /// Rows copied in one statement: PostgreSQL takes at most 65,535 values.

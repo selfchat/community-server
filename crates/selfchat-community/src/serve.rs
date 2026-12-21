@@ -10,7 +10,9 @@ use selfchat_proto::community::{
     CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res, EventKind,
     InvitePreview, LiveEvent, Permission, PictureKind, ServerInfo,
 };
+use selfchat_proto::device_removal::{DeviceRemoval, MAX_DEVICE_REMOVALS};
 use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
+use selfchat_proto::identity::DeviceCert;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::db::Db;
@@ -46,6 +48,7 @@ const FEATURES: &[&str] = &[
     "moderatorLog",
     "deleteCommunity",
     "linkPreviews",
+    "deviceRemovals",
 ];
 
 /// Everything connections share.
@@ -56,6 +59,10 @@ pub struct Server {
     /// Files in messages.
     pub files: Files,
     limiter: Limiter,
+    /// Sign-ins may run together. A removal waits until every sign-in
+    /// that read the old list has registered its connection.
+    sign_ins: tokio::sync::RwLock<()>,
+    devices: Mutex<HashMap<usize, (DeviceCert, Connection)>>,
 }
 
 impl Server {
@@ -66,6 +73,8 @@ impl Server {
             hub: Hub::default(),
             voice: Voice::default(),
             limiter: Limiter::default(),
+            sign_ins: Default::default(),
+            devices: Default::default(),
         }
     }
 
@@ -74,6 +83,53 @@ impl Server {
     pub fn with_voice_limit(mut self, max: usize) -> Self {
         self.voice = Voice::with_max(max);
         self
+    }
+
+    async fn remove_devices(&self, me: &str, removals: Vec<DeviceRemoval>) -> Outcome<()> {
+        if removals.len() > MAX_DEVICE_REMOVALS || removals.iter().any(|r| r.identity != me) {
+            return Err(Fail::Refused(
+                Code::Invalid,
+                format!(
+                    "Only send your own device removals, up to {MAX_DEVICE_REMOVALS} at a time."
+                ),
+            ));
+        }
+        if removals.is_empty() {
+            return Ok(());
+        }
+        // Apps resend the same signed notes on every sign-in. The exact
+        // notes already kept passed verify when stored. Check them again
+        // if the clock might have moved behind their timestamps.
+        let known = self.db.device_removals(me).await?;
+        let now = now_ms();
+        if removals.iter().all(|r| r.at <= now && known.contains(r)) {
+            return Ok(());
+        }
+        // A full list can take a while to check. Keep voice and other
+        // sign-ins moving, and change nothing unless every signature holds.
+        let removals = tokio::task::spawn_blocking(move || {
+            let now = now_ms();
+            if removals.iter().all(|r| r.verify(now)) {
+                Ok(removals)
+            } else {
+                Err(Fail::Refused(
+                    Code::Invalid,
+                    "A device removal isn't valid.".into(),
+                ))
+            }
+        })
+        .await??;
+        let _exclusive = self.sign_ins.write().await;
+        if self.db.keep_device_removals(me, &removals).await? {
+            let devices = self.devices.lock().expect("not poisoned");
+            for (cert, conn) in devices.values() {
+                if cert.identity == me && removals.iter().any(|r| r.refuses(cert)) {
+                    conn.close(0u32.into(), b"device removed");
+                    self.hub.publish_all(self.voice.leave(conn));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Publishes events, and whoever they take out of voice.
@@ -166,6 +222,11 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
             }
         });
     }
+    server
+        .devices
+        .lock()
+        .expect("not poisoned")
+        .remove(&conn.stable_id());
     screens.abort();
     voice.abort();
     if let Some(left) = server.voice.leave(&conn) {
@@ -491,12 +552,6 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 .await?,
         },
         Req::Hello { cert } => {
-            if let Some(identity) = session.identity.get() {
-                return Ok(Res::Welcome {
-                    identity: identity.clone(),
-                    server: server.info(Some(identity)).await?,
-                });
-            }
             limit(server, &session.device, Action::SignIn)?;
             let names_this_device =
                 cert.device_id().map(|d| d.encode()) == Some(session.device.clone());
@@ -506,8 +561,48 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                     "This device's certificate isn't valid.".into(),
                 ));
             }
-            let identity = cert.identity.clone();
-            if session.identity.set(identity.clone()).is_ok() && hub.arrive(&identity) {
+            let (identity, arrived) = {
+                let _signing_in = server.sign_ins.read().await;
+                if db
+                    .device_removals(&cert.identity)
+                    .await?
+                    .iter()
+                    .any(|r| r.refuses(&cert))
+                {
+                    return Err(Fail::Refused(
+                        Code::BadCert,
+                        "This device was removed from your account.".into(),
+                    ));
+                }
+                let mut devices = server.devices.lock().expect("not poisoned");
+                if session.conn.close_reason().is_some() {
+                    return Err(Fail::Refused(
+                        Code::BadCert,
+                        "The connection has closed.".into(),
+                    ));
+                }
+                let identity = cert.identity.clone();
+                if session.identity.set(identity.clone()).is_ok() {
+                    devices.insert(session.conn.stable_id(), (cert, session.conn.clone()));
+                    let arrived = hub.arrive(&identity);
+                    (identity, arrived)
+                } else {
+                    if signed_in(session)? != identity {
+                        return Err(Fail::Refused(
+                            Code::BadCert,
+                            "This connection is already signed in to another account.".into(),
+                        ));
+                    }
+                    // A second Hello may bring a newer certificate.
+                    if let Some((current, _)) = devices.get_mut(&session.conn.stable_id()) {
+                        if current.created_at < cert.created_at {
+                            *current = cert;
+                        }
+                    }
+                    (identity, false)
+                }
+            };
+            if arrived {
                 presence(server, &identity, true).await;
             }
             Res::Welcome {
@@ -755,10 +850,10 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             hub.publish_all(event);
             Res::Message { message }
         }
-        Req::RemoveDevices { .. } => error(
-            Code::Unsupported,
-            "This server doesn't support device removals.",
-        ),
+        Req::RemoveDevices { removals } => {
+            server.remove_devices(signed_in(session)?, removals).await?;
+            Res::Ok
+        }
         Req::SetEmbed { message, embed } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Message)?;
@@ -878,6 +973,14 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 },
             )?;
             hub.publish_all(joined.events);
+            // A removal or disconnect may have raced the permission check.
+            if session.conn.close_reason().is_some() {
+                hub.publish_all(server.voice.leave(&session.conn));
+                return Err(Fail::Refused(
+                    Code::BadCert,
+                    "The connection has closed.".into(),
+                ));
+            }
             // They may have left, been removed, or the channel deleted,
             // between the check above and taking the seat: then nothing
             // else would take them out again.

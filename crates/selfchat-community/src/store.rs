@@ -17,6 +17,7 @@ use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 
 use crate::access::{self, need, require, At};
 
+mod devices;
 mod emoji;
 mod moderation;
 mod pictures;
