@@ -120,6 +120,29 @@ not for someone reading the code.
 - **Description:** `## Why` (one or two sentences), `## Done when` (a
   checklist people can tick), and `## Not included` when it helps.
 
+## Database changes (selfchat/community-server)
+
+**Every change to the database must reach the servers already running.**
+Someone who updates their community server gets the new schema when it
+starts, with nothing to do by hand, and keeps everything it holds.
+
+The database is changed only by the sqlx migration files in
+`crates/selfchat-community/migrations/`, which every server applies once,
+in order, when it starts. sqlx records a checksum of each file it applied,
+so a server refuses to start if an applied file has changed.
+
+- **Never edit, rename, reorder or delete a migration file that has been
+  merged.** Add a new one at the end, with the next number.
+- **Add it to both `sqlite/` and `postgres/`**, with the same name.
+- Steps only add (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`). A new
+  column needs a default or must allow NULL, so existing rows still read.
+- A new table or column that `migrate` (SQLite to PostgreSQL) should carry
+  over goes in `src/migrate.rs` too.
+- Two branches adding a file with the same number: whichever merges
+  second renumbers its file to the next free one.
+- `every_old_version_upgrades_and_keeps_everything` starts from each past
+  version with a community in use. Make it read or write what you added.
+
 ## Checks before you push
 
 **Work in batches.** Implement several issues, then run the full checks
