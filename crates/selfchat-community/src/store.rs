@@ -11,11 +11,13 @@ use selfchat_proto::community::{
     CommunityState, CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory,
     LiveEvent, Member, Message, ModeratorAction, Permission, Pinned, Reaction, Role,
 };
+use selfchat_proto::dm::Embed;
 use selfchat_proto::identity::IdentityId;
 use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 
 use crate::access::{self, need, require, At};
 
+mod devices;
 mod emoji;
 mod moderation;
 mod pictures;
@@ -147,6 +149,15 @@ const EVENTS_LOCK: i64 = 0x73656c66_65766e74;
 /// Records a change and returns it as the live event to send.
 async fn record(conn: &mut AnyConnection, community: &str, event: EventKind) -> Outcome<LiveEvent> {
     let at = now_ms();
+    let preview_message = match &event {
+        EventKind::MessagePreview { message, .. } => Some(message.as_str()),
+        EventKind::MessageEdited { message } | EventKind::MessagePinned { message }
+            if message.embed.is_some() =>
+        {
+            Some(message.id.as_str())
+        }
+        _ => None,
+    };
     let body = serde_json::to_string(&event)?;
     // Apps catch up with every event after the last number they saw, in all
     // their communities, so numbers must appear in order across the server.
@@ -160,10 +171,11 @@ async fn record(conn: &mut AnyConnection, community: &str, event: EventKind) -> 
             .await?;
     }
     let (id,): (i64,) =
-        sqlx::query_as("INSERT INTO events (community, at, body) VALUES ($1, $2, $3) RETURNING id")
+        sqlx::query_as("INSERT INTO events (community, at, body, preview_message) VALUES ($1, $2, $3, $4) RETURNING id")
             .bind(community)
             .bind(at)
             .bind(body)
+            .bind(preview_message)
             .fetch_one(&mut *conn)
             .await?;
     Ok(LiveEvent {
@@ -436,6 +448,15 @@ fn category_from(community: &str, (id, name, _, overrides): &CategoryRow) -> Cat
     }
 }
 
+/// Include the answer around the list. Count one comma per message.
+fn page_budget() -> Outcome<usize> {
+    let empty = selfchat_proto::community::CommunityResponse::Messages {
+        messages: Vec::new(),
+        more: false,
+    };
+    Ok(limits::PAGE_BYTES - serde_json::to_vec(&empty)?.len())
+}
+
 type MessageRow = (
     String,
     String,
@@ -448,9 +469,10 @@ type MessageRow = (
     String,
     Option<String>,
     Option<i64>,
+    Option<String>,
 );
 const MESSAGE_COLUMNS: &str =
-    "id, channel, author, text, nonce, reply_to, sent_at, edited_at, mentions, pinned_by, pinned_at";
+    "id, channel, author, text, nonce, reply_to, sent_at, edited_at, mentions, pinned_by, pinned_at, embed";
 
 type FileRow = (String, String, String, i64, Option<i64>, Option<i64>);
 /// A file's row, then its community, message and uploader.
@@ -1762,34 +1784,55 @@ impl Db {
                 .fetch_all(self.pool())
                 .await?,
         };
-        let more = rows.len() as i64 > limit;
-        let rows = &rows[..rows.len().min(limit as usize)];
-        Ok((self.with_extras(rows).await?, more))
+        self.message_page(&rows, limit as usize).await
     }
 
-    /// Messages with their reactions and files.
-    async fn with_extras(&self, rows: &[MessageRow]) -> Outcome<Vec<Message>> {
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let reactions: Vec<(String, String)> = sqlx::query_as(
-                "SELECT emoji, identity FROM reactions WHERE message = $1 ORDER BY at, identity",
-            )
-            .bind(&row.0)
-            .fetch_all(self.pool())
-            .await?;
-            let files: Vec<FileRow> = sqlx::query_as(sql(format!(
-                "SELECT {FILE_COLUMNS} FROM files WHERE message = $1 ORDER BY position"
-            )))
-            .bind(&row.0)
-            .fetch_all(self.pool())
-            .await?;
-            out.push(message_from(
-                row,
-                group_reactions(reactions),
-                files.iter().map(file_from).collect(),
-            ));
+    /// History and search share a cursor: the last message actually sent.
+    async fn message_page(
+        &self,
+        rows: &[MessageRow],
+        limit: usize,
+    ) -> Outcome<(Vec<Message>, bool)> {
+        let mut page = Vec::new();
+        let mut left = page_budget()?;
+        for row in rows.iter().take(limit) {
+            let mut message = self.with_extras(row).await?;
+            let mut size = serde_json::to_vec(&message)?.len() + 1;
+            if size > left {
+                if !page.is_empty() {
+                    break;
+                }
+                // Reactions are unbounded. Even an exceptionally popular
+                // message must fit by itself so the cursor can advance.
+                message.reactions.clear();
+                size = serde_json::to_vec(&message)?.len() + 1;
+            }
+            left -= size;
+            page.push(message);
         }
-        Ok(out)
+        let more = page.len() < rows.len();
+        Ok((page, more))
+    }
+
+    /// A message with its reactions and files.
+    async fn with_extras(&self, row: &MessageRow) -> Outcome<Message> {
+        let reactions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT emoji, identity FROM reactions WHERE message = $1 ORDER BY at, identity",
+        )
+        .bind(&row.0)
+        .fetch_all(self.pool())
+        .await?;
+        let files: Vec<FileRow> = sqlx::query_as(sql(format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE message = $1 ORDER BY position"
+        )))
+        .bind(&row.0)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(message_from(
+            row,
+            group_reactions(reactions),
+            files.iter().map(file_from).collect(),
+        ))
     }
 
     /// A channel's pinned messages, newest pin first.
@@ -1803,7 +1846,38 @@ impl Db {
         .bind(limits::PAGE as i64)
         .fetch_all(self.pool())
         .await?;
-        self.with_extras(&rows).await
+        // Reserve room for the words of every pin first, then put back
+        // as many pictures as fit, starting with the newest pin.
+        let mut left = page_budget()?;
+        let mut pins = Vec::new();
+        let mut previews = Vec::new();
+        for row in &rows {
+            let mut pin = self.with_extras(row).await?;
+            if pin.embed.as_ref().is_some_and(Embed::shows_media) {
+                let full = pin.embed.take().unwrap();
+                let words = full.clone().without_media();
+                let extra = serde_json::to_vec(&full)?.len() - serde_json::to_vec(&words)?.len();
+                previews.push((pins.len(), full, extra));
+                pin.embed = Some(words);
+            }
+            let mut size = serde_json::to_vec(&pin)?.len() + 1;
+            if size > left {
+                pin.reactions.clear();
+                size = serde_json::to_vec(&pin)?.len() + 1;
+                if size > left {
+                    break; // Even the text alone can exceed a frame.
+                }
+            }
+            left -= size;
+            pins.push(pin);
+        }
+        for (index, preview, extra) in previews {
+            if index < pins.len() && extra <= left {
+                pins[index].embed = Some(preview);
+                left -= extra;
+            }
+        }
+        Ok(pins)
     }
 
     /// Pins or unpins a message, as owner or moderator. Doing what's
@@ -1999,10 +2073,7 @@ impl Db {
         let Some(row) = row else {
             return refuse(Code::NotFound, "There's no such message.");
         };
-        Ok(self
-            .with_extras(std::slice::from_ref(&row))
-            .await?
-            .remove(0))
+        self.with_extras(&row).await
     }
 
     /// Posts a message. The same `nonce` from the same person in the same
@@ -2158,9 +2229,10 @@ impl Db {
             files: carried,
             mentions: mentioned,
             pinned: None,
+            embed: None,
         };
         sqlx::query(sql(format!(
-            "INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, NULL, NULL)"
+            "INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, NULL, NULL, NULL)"
         )))
         .bind(&message.id)
         .bind(channel)
@@ -2192,6 +2264,71 @@ impl Db {
         Ok((message, Some(event)))
     }
 
+    /// A preview may arrive after an edit or a change of permissions.
+    /// Check both against the message under the community lock.
+    pub async fn set_embed(&self, id: &str, by: &str, embed: Embed) -> Outcome<LiveEvent> {
+        let absent = || Fail::Refused(Code::NotFound, "There's no such message.".into());
+        let (community, channel): (String, String) = sqlx::query_as(
+            "SELECT c.community, m.channel FROM messages m JOIN channels c ON m.channel = c.id WHERE m.id = $1",
+        ).bind(id).fetch_optional(self.pool()).await?.ok_or_else(absent)?;
+        let mut tx = self.change().await?;
+        let conn = tx.acquire().await?;
+        lock_community(conn, &community).await?;
+        let (_, allowed) = require(
+            conn,
+            &community,
+            by,
+            At::Channel(&channel),
+            Permission::SendMessages,
+            "You can't send messages in this channel.",
+        )
+        .await
+        .map_err(|e| match e {
+            Fail::Refused(Code::NotFound, _) => absent(),
+            other => other,
+        })?;
+        let (author, text): (String, String) =
+            sqlx::query_as("SELECT author, text FROM messages WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(absent)?;
+        if author != by {
+            return refuse(Code::NotAllowed, "You can only change your own messages.");
+        }
+        let embed = embed.cleaned();
+        if !embed.valid() || !text.contains(&embed.url) {
+            return refuse(
+                Code::Invalid,
+                "That preview doesn't match a link in the message.",
+            );
+        }
+        if embed.shows_media() {
+            need(
+                &allowed,
+                Permission::AttachFiles,
+                "You can't send files in this channel.",
+            )?;
+        }
+        sqlx::query("UPDATE messages SET embed = $1 WHERE id = $2")
+            .bind(serde_json::to_string(&embed)?)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        let event = record(
+            conn,
+            &community,
+            EventKind::MessagePreview {
+                channel,
+                message: id.into(),
+                embed,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(event)
+    }
+
     /// Changes your own message.
     pub async fn edit(&self, id: &str, by: &str, text: &str) -> Outcome<(Message, LiveEvent)> {
         let message = self.message(id).await?;
@@ -2221,9 +2358,13 @@ impl Db {
         if row.2 != by {
             return refuse(Code::NotAllowed, "You can only change your own messages.");
         }
-        sqlx::query("UPDATE messages SET text = $1, edited_at = $2 WHERE id = $3")
+        let embed = row.11.as_deref().filter(|json| {
+            serde_json::from_str::<Embed>(json).is_ok_and(|e| text.contains(&e.url))
+        });
+        sqlx::query("UPDATE messages SET text = $1, edited_at = $2, embed = $3 WHERE id = $4")
             .bind(&text)
             .bind(now_ms())
+            .bind(embed)
             .bind(id)
             .execute(&mut *conn)
             .await?;
@@ -2520,6 +2661,7 @@ fn message_from(row: &MessageRow, reactions: Vec<Reaction>, files: Vec<Community
         reactions,
         files,
         mentions: serde_json::from_str(&row.8).unwrap_or_default(),
+        embed: row.11.as_deref().and_then(|s| serde_json::from_str(s).ok()),
         pinned: match (&row.9, row.10) {
             (Some(by), Some(at)) => Some(Pinned { by: by.clone(), at }),
             _ => None,

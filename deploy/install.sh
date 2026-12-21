@@ -5,7 +5,7 @@
 #
 # Detects the CPU, installs the binary and a systemd service with a user of
 # its own, starts it and prints the owner link. Run again to update.
-# SELFCHAT_VERSION=0.7.0 picks a version; the newest otherwise.
+# SELFCHAT_VERSION=0.8.0 picks a version; the newest otherwise.
 set -eu
 
 REPO="selfchat/community-server"

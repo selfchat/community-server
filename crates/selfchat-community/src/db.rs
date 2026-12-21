@@ -298,6 +298,109 @@ mod tests {
         assert_eq!(kept, token_hash(&token));
     }
 
+    /// Every server that's already running gets the whole schema when it's
+    /// updated, from any older version, and keeps what it holds.
+    async fn upgrades_from_every_version(all: &Migrator, admin: Option<&str>) {
+        let steps: Vec<_> = all.iter().cloned().collect();
+        // 1 is before communities: there's nothing to keep yet.
+        for version in 2..=steps.len() {
+            let dir = tempfile::tempdir().unwrap();
+            install_default_drivers();
+            let url = match admin {
+                Some(admin) => {
+                    let name = format!(
+                        "upgrade_test_{}",
+                        crate::store::new_id()
+                            .to_lowercase()
+                            .replace(['-', '_'], "")
+                    );
+                    let pool = AnyPool::connect(admin).await.unwrap();
+                    pool.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+                        .await
+                        .unwrap();
+                    pool.close().await;
+                    format!("{}/{name}", admin.rsplit_once('/').unwrap().0)
+                }
+                None => {
+                    let file = dir.path().join(SQLITE_FILE).display().to_string();
+                    let path = file.replace('\\', "/");
+                    format!("sqlite:///{}?mode=rwc", path.trim_start_matches('/'))
+                }
+            };
+
+            // A server from back then, with a community in use.
+            let old = AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            Migrator::with_migrations(steps[..version].to_vec())
+                .run(&old)
+                .await
+                .unwrap();
+            for sql in [
+                "INSERT INTO communities (id, name, owner, created_at) VALUES ('c', 'Book club', 'alice', 1)",
+                "INSERT INTO members (community, identity, role, joined_at) VALUES ('c', 'alice', 'owner', 1)",
+                "INSERT INTO channels (id, community, name, kind, position) VALUES ('general', 'c', 'general', 'text', 0)",
+                "INSERT INTO messages (id, channel, author, text, nonce, sent_at) VALUES ('m', 'general', 'alice', 'See https://example.com', 'n', 1)",
+                "INSERT INTO events (community, at, body) VALUES ('c', 1, '{}')",
+            ] {
+                old.execute(sql).await.unwrap();
+            }
+            old.close().await;
+
+            // Started again with this version: it reads and writes as a new one does.
+            let db = Db::open(admin.map(|_| url.as_str()), dir.path())
+                .await
+                .unwrap_or_else(|e| panic!("upgrading from version {version}: {e:#}"));
+            let (done,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(done as usize, steps.len(), "from version {version}");
+            assert_eq!(db.communities_of("alice").await.unwrap(), ["c"]);
+            let embed = serde_json::from_value(
+                serde_json::json!({ "url": "https://example.com", "title": "A page" }),
+            )
+            .unwrap();
+            db.set_embed("m", "alice", embed).await.unwrap();
+            let (kept, _) = db.messages("general", "alice", None, 10).await.unwrap();
+            assert_eq!(kept.len(), 1, "from version {version}");
+            assert_eq!(kept[0].text, "See https://example.com");
+            assert!(kept[0].embed.is_some(), "from version {version}");
+            assert!(db.device_removals("alice").await.unwrap().is_empty());
+            assert_eq!(
+                db.events_after(0, &["c".into()], 10).await.unwrap().len(),
+                2
+            );
+            db.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn every_old_version_upgrades_and_keeps_everything() {
+        upgrades_from_every_version(&SQLITE, None).await;
+    }
+
+    /// With `SELFCHAT_TEST_POSTGRES_URL`, in new databases of its own.
+    #[tokio::test]
+    async fn every_old_version_upgrades_on_postgres_too() {
+        if let Ok(admin) = std::env::var("SELFCHAT_TEST_POSTGRES_URL") {
+            upgrades_from_every_version(&POSTGRES, Some(&admin)).await;
+        }
+    }
+
+    /// The two databases take the same steps, so neither is left behind.
+    #[test]
+    fn both_databases_have_the_same_steps() {
+        let names = |m: &Migrator| -> Vec<_> {
+            m.iter()
+                .map(|s| (s.version, s.description.clone()))
+                .collect()
+        };
+        assert_eq!(names(&SQLITE), names(&POSTGRES));
+    }
+
     /// Runs the same checks against PostgreSQL when
     /// `SELFCHAT_TEST_POSTGRES_URL` points at an empty database.
     #[tokio::test]

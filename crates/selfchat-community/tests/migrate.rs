@@ -65,6 +65,23 @@ async fn everything_moves_to_postgres_once() {
             .unwrap();
         last = message.id;
     }
+    let url = "https://example.org";
+    old.edit(&last, "bob", url).await.unwrap();
+    old.set_embed(
+        &last,
+        "bob",
+        selfchat_proto::dm::Embed {
+            url: url.into(),
+            title: Some("A book".into()),
+            description: None,
+            site: None,
+            image: Some("data:image/png;base64,aGk=".into()),
+            is_image: false,
+            video: None,
+        },
+    )
+    .await
+    .unwrap();
     old.react(&last, "alice", "🎉", true).await.unwrap();
     old.pin(&last, "alice", true).await.unwrap();
     old.remove(&id, "alice", "mallory", true).await.unwrap();

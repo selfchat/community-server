@@ -7,10 +7,12 @@ straight to it instead of through a relay: see [Open the port](#open-the-port).
 
 Everything a community has is stored on its server. Channel messages aren't
 end-to-end encrypted: whoever runs the server can read them. Direct chats
-and groups never go through a community server.
+and groups never go through a community server. The server keeps signed
+device removals from members so a removed device can't sign in again
+unless you add it back.
 
 > **Not ready for people yet.** The server holds communities, channels,
-> messages and invites, and speaks the community protocol
+> messages with link previews and invites, and speaks the community protocol
 > (`selfchat_proto::community`), but the app can't connect to it yet.
 
 ## 1. Start it
