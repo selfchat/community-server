@@ -165,9 +165,7 @@ impl Db {
             };
         }
         let rows: Vec<MessageRow> = q.fetch_all(&mut *conn).await?;
-        let more = rows.len() as i64 > limit;
-        let rows = &rows[..rows.len().min(limit as usize)];
-        Ok((self.with_extras(rows).await?, more))
+        self.message_page(&rows, limit as usize).await
     }
 }
 

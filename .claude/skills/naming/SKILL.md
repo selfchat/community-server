@@ -106,6 +106,7 @@ code that needs it.
 | **Direct messages** | The home tab in the title bar, which lists your direct chats and groups; and, in its chat list, the section and filter for direct chats. Nowhere else. | `/direct` route, `people` filter | DMs, Inbox, Chats, People |
 | **message** | One thing sent in a chat: text, files, or both. | `Message` | post, chat (for one message) |
 | **file** | Anything attached to a message, pictures included. | `attachment`, `blob` (stored bytes) | attachment (on screen), media, upload |
+| **link preview** | The card, picture or player a message shows for its first link, made by the sender's device. | `Embed`, `embed` (wire) | embed (on screen), unfurl, link card |
 | **reaction**, **reply**, **forward**, **pin**, **edit** | What you can do to a message. | same words | react-to, quote, share (for forward) |
 | **delete for everyone**, **delete for me** | Deleting a message. | `delete_for_everyone`, `delete_for_me` | unsend, retract, remove (for messages) |
 | **clear** | Deleting a chat's messages from this device only. | `clear_chat` | wipe, empty, purge |

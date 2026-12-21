@@ -10,7 +10,7 @@ end-to-end encrypted: whoever runs the server can read them. Direct chats
 and groups never go through a community server.
 
 > **Not ready for people yet.** The server holds communities, channels,
-> messages and invites, and speaks the community protocol
+> messages with link previews and invites, and speaks the community protocol
 > (`selfchat_proto::community`), but the app can't connect to it yet.
 
 ## 1. Start it

@@ -23,7 +23,7 @@ use crate::voice::{Joining, Voice, TALKING_EVERY};
 /// How long a request may take to arrive.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Events sent per page while catching up.
-const CATCH_UP_PAGE: u32 = 500;
+const CATCH_UP_PAGE: u32 = 32; // Events can carry a 200 KiB picture each.
 /// What this server can do, for [`ServerInfo::features`].
 const FEATURES: &[&str] = &[
     "communities",
@@ -45,6 +45,7 @@ const FEATURES: &[&str] = &[
     "bans",
     "moderatorLog",
     "deleteCommunity",
+    "linkPreviews",
 ];
 
 /// Everything connections share.
@@ -754,6 +755,16 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
             hub.publish_all(event);
             Res::Message { message }
         }
+        Req::RemoveDevices { .. } => error(
+            Code::Unsupported,
+            "This server doesn't support device removals.",
+        ),
+        Req::SetEmbed { message, embed } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Message)?;
+            hub.publish(db.set_embed(&message, me, embed).await?);
+            Res::Ok
+        }
         Req::Edit { message, text } => {
             let (message, event) = db.edit(&message, signed_in(session)?, &text).await?;
             hub.publish(event);
@@ -1398,6 +1409,7 @@ impl Sight {
             | EventKind::MessageEdited { message }
             | EventKind::MessagePinned { message } => Some(message.channel.as_str()),
             EventKind::MessageDeleted { channel, .. }
+            | EventKind::MessagePreview { channel, .. }
             | EventKind::Reaction { channel, .. }
             | EventKind::Typing { channel, .. }
             | EventKind::VoiceTalking { channel, .. } => Some(channel.as_str()),

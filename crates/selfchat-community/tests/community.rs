@@ -14,13 +14,13 @@ use selfchat_community::files::Files;
 use selfchat_community::key;
 use selfchat_community::serve::Server;
 use selfchat_proto::call::AudioPacket;
+use selfchat_proto::community::{limits, SearchQuery, VoiceAudio, VoiceMember};
 use selfchat_proto::community::{
     ChannelKind, CommunityErrorCode as Code, CommunityRequest as Req, CommunityResponse as Res,
     CommunityState, EventKind, InviteLink, Layout, LayoutCategory, LiveEvent, LogEntry,
     ModeratorAction, OverrideTarget, Permission, PictureKind, Role, EVERYONE,
 };
-use selfchat_proto::community::{VoiceAudio, VoiceMember};
-use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
+use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len, Embed};
 use selfchat_proto::identity::{DeviceCert, DeviceKey, Identity, RecoveryWords};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -1432,7 +1432,13 @@ async fn a_hidden_channel_sends_nothing_to_those_who_cant_see_it() {
             _ => {}
         }
     }
-    send(&alice, &general, "just us", "n1").await;
+    let message = send(&alice, &general, LINK, "n1").await;
+    alice
+        .ok(Req::SetEmbed {
+            message,
+            embed: preview(),
+        })
+        .await;
     // Nor does he learn who's in the hidden voice channel, or talking there.
     let mut own = alice.subscribe(0).await;
     alice.join_voice(&lounge).await;
@@ -2562,4 +2568,279 @@ async fn an_owner_deletes_a_community_for_everyone() {
         .await
         .unwrap();
     assert_eq!(left.len(), 1, "only that it was deleted: {left:?}");
+}
+
+const LINK: &str = "https://example.org/book";
+
+fn preview() -> Embed {
+    Embed {
+        url: LINK.into(),
+        title: Some("  A book  ".into()),
+        description: Some(" ".into()),
+        site: None,
+        image: Some("data:image/png;base64,aGk=".into()),
+        is_image: true,
+        video: None,
+    }
+}
+
+#[tokio::test]
+async fn link_previews_need_the_author_and_channel_permissions() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let bob = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let channel = general(&community);
+    join(
+        &bob,
+        &invite_code(&alice, &community.summary.id, None).await,
+    )
+    .await;
+    let Res::Info { server: info } = bob.ok(Req::Info).await else {
+        panic!()
+    };
+    assert!(info
+        .features
+        .iter()
+        .any(|feature| feature == "linkPreviews"));
+    let message = send(&bob, &channel, LINK, "book").await;
+    let set = |embed| Req::SetEmbed {
+        message: message.clone(),
+        embed,
+    };
+    alice.refused(set(preview()), Code::NotAllowed).await;
+    bob.refused(
+        set(Embed {
+            image: Some("bad".into()),
+            ..preview()
+        }),
+        Code::Invalid,
+    )
+    .await;
+    bob.refused(
+        set(Embed {
+            url: "https://example.org/other".into(),
+            ..preview()
+        }),
+        Code::Invalid,
+    )
+    .await;
+    let deny = |permission| Req::SetOverride {
+        place: channel.clone(),
+        who: OverrideTarget::Role {
+            id: EVERYONE.into(),
+        },
+        allow: vec![],
+        deny: vec![permission],
+    };
+    alice.ok(deny(Permission::AttachFiles)).await;
+    bob.refused(set(preview()), Code::NotAllowed).await;
+    bob.refused(
+        set(Embed {
+            video: Some("youtube:abcdef".into()),
+            ..preview().without_media()
+        }),
+        Code::NotAllowed,
+    )
+    .await;
+    bob.ok(set(preview().without_media())).await;
+    alice.ok(deny(Permission::SendMessages)).await;
+    bob.refused(set(preview().without_media()), Code::NotAllowed)
+        .await;
+    alice.ok(deny(Permission::ViewChannel)).await;
+    let hidden = bob.ask(set(preview())).await;
+    let missing = bob
+        .ask(Req::SetEmbed {
+            message: "missing".into(),
+            embed: preview(),
+        })
+        .await;
+    assert!(matches!(
+        hidden,
+        Res::Error {
+            code: Code::NotFound,
+            ..
+        }
+    ));
+    assert_eq!(hidden, missing);
+    // One send and eight attempts above used the same allowance.
+    for _ in 9..120 {
+        bob.refused(set(preview()), Code::NotFound).await;
+    }
+    bob.refused(set(preview()), Code::TooMany).await;
+}
+
+#[tokio::test]
+async fn link_previews_arrive_live_and_on_catch_up_and_go_away_with_the_message() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let bob = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let channel = general(&community);
+    let id = community.summary.id;
+    join(&bob, &invite_code(&alice, &id, None).await).await;
+    let message = send(&bob, &channel, LINK, "book").await;
+    let after = server.db.latest_event().await.unwrap();
+    let mut live = alice.subscribe(after).await;
+    let set = || Req::SetEmbed {
+        message: message.clone(),
+        embed: preview(),
+    };
+    assert!(matches!(bob.ok(set()).await, Res::Ok));
+    let event = next_event(&mut live).await;
+    assert_eq!(
+        event.event,
+        EventKind::MessagePreview {
+            channel: channel.clone(),
+            message: message.clone(),
+            embed: preview().cleaned(),
+        }
+    );
+    assert_eq!(next_event(&mut alice.subscribe(after).await).await, event);
+    let edit = |text: &str| Req::Edit {
+        message: message.clone(),
+        text: text.into(),
+    };
+    bob.ok(edit(&format!("Read {LINK}"))).await;
+    assert!(
+        matches!(next_event(&mut live).await.event, EventKind::MessageEdited {message} if message.embed == Some(preview().cleaned()))
+    );
+    bob.ok(edit("Gone")).await;
+    assert!(
+        matches!(next_event(&mut live).await.event, EventKind::MessageEdited {message} if message.embed.is_none())
+    );
+    assert!(server
+        .db
+        .messages(&channel, &alice.id(), None, 1)
+        .await
+        .unwrap()
+        .0[0]
+        .embed
+        .is_none());
+    bob.refused(set(), Code::Invalid).await;
+    bob.ok(edit(LINK)).await;
+    bob.ok(set()).await;
+    alice
+        .ok(Req::Pin {
+            message: message.clone(),
+            on: true,
+        })
+        .await;
+    alice
+        .ok(Req::Report {
+            community: id.clone(),
+            message: Some(message.clone()),
+            identity: None,
+            reason: "Check".into(),
+        })
+        .await;
+    alice
+        .ok(Req::Delete {
+            message: message.clone(),
+        })
+        .await;
+    bob.refused(set(), Code::NotFound).await;
+    let mut replay = alice.subscribe(after).await;
+    loop {
+        let event = next_event(&mut replay).await.event;
+        assert!(!serde_json::to_string(&event)
+            .unwrap()
+            .contains("data:image"));
+        assert!(!matches!(event, EventKind::MessagePreview { .. }));
+        if matches!(event, EventKind::MessageDeleted { .. }) {
+            break;
+        }
+    }
+    let reports = alice
+        .ok(Req::Reports {
+            community: id.clone(),
+        })
+        .await;
+    let log = alice.log(&id, None, 10).await;
+    assert!(!serde_json::to_string(&(reports, log))
+        .unwrap()
+        .contains("data:image"));
+}
+
+#[tokio::test]
+async fn large_link_previews_page_without_gaps_and_pins_keep_the_words() {
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let channel = general(&community);
+    let embed = Embed {
+        image: Some(format!("data:image/png;base64,{}", "a".repeat(200_000))),
+        ..preview()
+    };
+    let mut expected = vec![];
+    for i in 0..8 {
+        let message = send(&alice, &channel, LINK, &format!("n{i}")).await;
+        alice
+            .ok(Req::SetEmbed {
+                message: message.clone(),
+                embed: embed.clone(),
+            })
+            .await;
+        alice
+            .ok(Req::Pin {
+                message: message.clone(),
+                on: true,
+            })
+            .await;
+        expected.push(message);
+    }
+    expected.reverse();
+    for search in [false, true] {
+        let mut seen = vec![];
+        loop {
+            let cursor = seen.last().cloned();
+            let req = if search {
+                Req::Search {
+                    community: community.summary.id.clone(),
+                    query: SearchQuery {
+                        words: "book".into(),
+                        older_than: cursor,
+                        limit: 100,
+                        ..Default::default()
+                    },
+                }
+            } else {
+                Req::Messages {
+                    channel: channel.clone(),
+                    before: cursor,
+                    limit: 100,
+                }
+            };
+            let answer = alice.ok(req).await;
+            assert!(serde_json::to_vec(&answer).unwrap().len() <= limits::PAGE_BYTES);
+            let Res::Messages { messages, more } = answer else {
+                panic!()
+            };
+            assert!(!messages.is_empty());
+            for m in messages {
+                assert!(m.embed.unwrap().image == embed.image);
+                seen.push(m.id);
+            }
+            assert!(seen.len() <= expected.len());
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(seen, expected);
+    }
+    let pins = alice.ok(Req::Pins { channel }).await;
+    assert!(serde_json::to_vec(&pins).unwrap().len() <= limits::PAGE_BYTES);
+    let Res::Messages {
+        messages,
+        more: false,
+    } = pins
+    else {
+        panic!()
+    };
+    assert_eq!(messages.len(), expected.len());
+    for (i, message) in messages.into_iter().enumerate() {
+        let preview = message.embed.unwrap();
+        assert_eq!(preview.title.as_deref(), Some("A book"));
+        assert_eq!(preview.shows_media(), i < 3);
+    }
 }
