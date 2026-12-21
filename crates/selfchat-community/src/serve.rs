@@ -1378,6 +1378,13 @@ async fn subscribe(
         for event in page {
             sent.insert(event.id);
             last = event.id;
+            // Deleted since their communities were read, just now.
+            if event.event == EventKind::CommunityDeleted {
+                write_deleted(&mut send, &event, &me).await?;
+                communities.remove(&event.community);
+                sights.remove(&event.community);
+                continue;
+            }
             if !sights.contains_key(&event.community) {
                 let sight = Sight::read(server, &event.community, &me).await?;
                 sights.insert(event.community.clone(), sight);
@@ -1416,17 +1423,7 @@ async fn subscribe(
         }
         let community = event.community.clone();
         if event.event == EventKind::CommunityDeleted {
-            // Apps that don't know this event understand leaving.
-            let gone = LiveEvent {
-                id: 0,
-                community: community.clone(),
-                at: event.at,
-                event: EventKind::MemberLeft {
-                    identity: me.clone(),
-                },
-            };
-            write(&mut send, &event).await?;
-            write(&mut send, &gone).await?;
+            write_deleted(&mut send, &event, &me).await?;
             communities.remove(&community);
             sights.remove(&community);
             continue;
@@ -1449,6 +1446,21 @@ async fn subscribe(
     }
     send.finish()?;
     Ok(())
+}
+
+/// Tells a subscriber a community was deleted. Apps that don't know that
+/// event understand leaving, so it comes too.
+async fn write_deleted(send: &mut SendStream, event: &LiveEvent, me: &str) -> anyhow::Result<()> {
+    let gone = LiveEvent {
+        id: 0,
+        community: event.community.clone(),
+        at: event.at,
+        event: EventKind::MemberLeft {
+            identity: me.to_string(),
+        },
+    };
+    write(send, event).await?;
+    write(send, &gone).await
 }
 
 /// What one subscriber may see in a community.
