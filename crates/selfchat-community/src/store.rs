@@ -11,7 +11,7 @@ use selfchat_proto::community::{
     CommunityState, CommunitySummary, EventKind, Invite, InviteLink, Layout, LayoutCategory,
     LiveEvent, Member, Message, ModeratorAction, Permission, Pinned, Reaction, Role,
 };
-use selfchat_proto::dm::Embed;
+use selfchat_proto::dm::{Embed, PresenceState, ShownStatus};
 use selfchat_proto::identity::IdentityId;
 use sqlx::{Acquire, AnyConnection, AssertSqlSafe};
 
@@ -25,7 +25,7 @@ mod roles;
 mod search;
 use crate::db::{meta, Db};
 use crate::now;
-pub use roles::Online;
+pub use roles::Shows;
 
 /// Why a request didn't go ahead.
 #[derive(Debug)]
@@ -313,7 +313,7 @@ async fn member_from(
     conn: &mut AnyConnection,
     community: &str,
     (identity, role, joined_at, name, name_color): MemberRow,
-    online: bool,
+    shown: ShownStatus,
     roles: &[selfchat_proto::community::CommunityRole],
 ) -> Outcome<Member> {
     let theirs = access::member_roles_in(conn, community, &identity).await?;
@@ -331,7 +331,8 @@ async fn member_from(
         role: access::tier(owner, &set),
         identity,
         joined_at,
-        online,
+        online: shown.state != PresenceState::Offline,
+        status: Some(shown),
         name: name.unwrap_or_default(),
         name_color: name_color.filter(|c| !c.is_empty()),
         roles: theirs,
@@ -343,7 +344,7 @@ async fn one_member_in(
     conn: &mut AnyConnection,
     community: &str,
     identity: &str,
-    online: bool,
+    shown: ShownStatus,
 ) -> Outcome<Option<Member>> {
     let row: Option<MemberRow> = sqlx::query_as(
         "SELECT m.identity, m.role, m.joined_at, p.name, p.name_color FROM members m          LEFT JOIN profiles p ON p.identity = m.identity WHERE m.community = $1 AND m.identity = $2",
@@ -355,7 +356,7 @@ async fn one_member_in(
     let Some(row) = row else { return Ok(None) };
     let roles = access::roles_in(conn, community).await?;
     Ok(Some(
-        member_from(conn, community, row, online, &roles).await?,
+        member_from(conn, community, row, shown, &roles).await?,
     ))
 }
 
@@ -729,7 +730,7 @@ impl Db {
         &self,
         community: &str,
         identity: &str,
-        online: &(dyn Fn(&str) -> bool + Sync),
+        shows: Shows<'_>,
     ) -> Outcome<CommunityState> {
         // The newest event number first: a change made while the rest is
         // read is then replayed to the app by catching up (it's the whole
@@ -777,8 +778,8 @@ impl Db {
         .await?;
         let mut members = Vec::with_capacity(member_rows.len());
         for row in member_rows {
-            let is_online = online(&row.0);
-            members.push(member_from(conn, community, row, is_online, &me.all).await?);
+            let shown = shows(&row.0);
+            members.push(member_from(conn, community, row, shown, &me.all).await?);
         }
         Ok(CommunityState {
             summary,
@@ -978,7 +979,12 @@ impl Db {
 
     /// Joins with an invite. Joining a community you're in is harmless and
     /// doesn't use the invite up.
-    pub async fn join(&self, code: &str, identity: &str) -> Outcome<(String, Option<LiveEvent>)> {
+    pub async fn join(
+        &self,
+        code: &str,
+        identity: &str,
+        shown: ShownStatus,
+    ) -> Outcome<(String, Option<LiveEvent>)> {
         let code = code.trim();
         let invited: Option<(String,)> =
             sqlx::query_as("SELECT community FROM invites WHERE code = $1")
@@ -1038,7 +1044,7 @@ impl Db {
             .execute(&mut *conn)
             .await?;
         let _ = joined_at;
-        let Some(member) = one_member_in(conn, &community, identity, true).await? else {
+        let Some(member) = one_member_in(conn, &community, identity, shown).await? else {
             return Err(Fail::Refused(
                 Code::Server,
                 "Joining didn't finish. Try again.".into(),
@@ -2520,6 +2526,7 @@ impl Db {
         identity: &str,
         name: &str,
         name_color: Option<&str>,
+        shown: ShownStatus,
     ) -> Outcome<Vec<LiveEvent>> {
         let name = clean_member_name(name)?;
         let name_color = name_color.map(str::trim).filter(|c| !c.is_empty());
@@ -2553,8 +2560,7 @@ impl Db {
         .await?;
         let mut events = Vec::with_capacity(communities.len());
         for (community,) in &communities {
-            // Online: they're the one asking.
-            if let Some(member) = one_member_in(conn, community, identity, true).await? {
+            if let Some(member) = one_member_in(conn, community, identity, shown).await? {
                 events.push(record(conn, community, EventKind::MemberUpdated { member }).await?);
             }
         }
@@ -2807,9 +2813,11 @@ mod races {
             let (db, code) = (db.clone(), code.clone());
             asks.spawn(async move {
                 let who = format!("person-{n}");
-                db.join(&code, &who).await.map_err(|e| format!("{e:?}"))?;
+                db.join(&code, &who, ShownStatus::ONLINE)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
                 for turn in 0..10 {
-                    db.set_profile(&who, &format!("Name {turn}"), None)
+                    db.set_profile(&who, &format!("Name {turn}"), None, ShownStatus::ONLINE)
                         .await
                         .map_err(|e| format!("{e:?}"))?;
                 }
@@ -2828,7 +2836,10 @@ mod races {
         let mut set = JoinSet::new();
         for i in 0..20 {
             let (db, code) = (db.clone(), code.clone());
-            set.spawn(async move { db.join(&code, &format!("guest{i}")).await });
+            set.spawn(async move {
+                db.join(&code, &format!("guest{i}"), ShownStatus::ONLINE)
+                    .await
+            });
         }
         let mut joined = 0;
         while let Some(done) = set.join_next().await {
@@ -2856,7 +2867,7 @@ mod races {
         let mut set = JoinSet::new();
         for _ in 0..8 {
             let (db, code) = (db.clone(), code.clone());
-            set.spawn(async move { db.join(&code, "carol").await });
+            set.spawn(async move { db.join(&code, "carol", ShownStatus::ONLINE).await });
         }
         let mut new = 0;
         while let Some(done) = set.join_next().await {
@@ -2884,7 +2895,10 @@ mod races {
             let (a, b) = (db.clone(), db.clone());
             let (join_code, join_who) = (code.clone(), who.clone());
             let (c, ban_who) = (community.clone(), who.clone());
-            let joining = tokio::spawn(async move { a.join(&join_code, &join_who).await });
+            let joining =
+                tokio::spawn(
+                    async move { a.join(&join_code, &join_who, ShownStatus::ONLINE).await },
+                );
             let banning = tokio::spawn(async move { b.remove(&c, OWNER, &ban_who, true).await });
             let _ = joining.await.unwrap();
             assert!(banning.await.unwrap().is_ok());
@@ -2899,7 +2913,7 @@ mod races {
     async fn leaving_twice_at_once_is_one_event() {
         let (_dir, db, community) = setup().await;
         let code = invite(&db, &community, None).await;
-        db.join(&code, "dave").await.unwrap();
+        db.join(&code, "dave", ShownStatus::ONLINE).await.unwrap();
         let mut set = JoinSet::new();
         for _ in 0..6 {
             let (db, community) = (db.clone(), community.clone());
@@ -2989,7 +3003,7 @@ mod races {
             let (_dir, db, community) = setup().await;
             let channel = general(&db, &community).await;
             let code = invite(&db, &community, None).await;
-            db.join(&code, "erin").await.unwrap();
+            db.join(&code, "erin", ShownStatus::ONLINE).await.unwrap();
             let mut set = JoinSet::new();
             for i in 0..10 {
                 let (db, channel) = (db.clone(), channel.clone());
@@ -3133,7 +3147,7 @@ mod profiles {
     }
 
     async fn member(db: &Db, community: &str, identity: &str) -> Member {
-        db.snapshot(community, OWNER, &|_| false)
+        db.snapshot(community, OWNER, &|_| ShownStatus::OFFLINE)
             .await
             .unwrap()
             .members
@@ -3150,7 +3164,7 @@ mod profiles {
             .await
             .unwrap()
             .code;
-        db.join(&code, "bob").await.unwrap();
+        db.join(&code, "bob", ShownStatus::ONLINE).await.unwrap();
         assert_eq!(
             member(&db, &community, "bob").await.name,
             "",
@@ -3158,7 +3172,12 @@ mod profiles {
         );
 
         let events = db
-            .set_profile("bob", "  Bob   Smith ", Some("#7cb8ff"))
+            .set_profile(
+                "bob",
+                "  Bob   Smith ",
+                Some("#7cb8ff"),
+                ShownStatus::ONLINE,
+            )
             .await
             .unwrap();
         assert_eq!(events.len(), 1);
@@ -3173,12 +3192,14 @@ mod profiles {
 
         // The same again changes nothing.
         assert!(db
-            .set_profile("bob", "Bob Smith", Some("#7cb8ff"))
+            .set_profile("bob", "Bob Smith", Some("#7cb8ff"), ShownStatus::ONLINE)
             .await
             .unwrap()
             .is_empty());
 
-        db.set_profile("bob", "Robert", None).await.unwrap();
+        db.set_profile("bob", "Robert", None, ShownStatus::ONLINE)
+            .await
+            .unwrap();
         let bob = member(&db, &community, "bob").await;
         assert_eq!((bob.name.as_str(), bob.name_color), ("Robert", None));
         // Only Bob's own entry changed.
@@ -3188,13 +3209,15 @@ mod profiles {
     #[tokio::test]
     async fn a_name_set_before_joining_comes_with_the_join() {
         let (_dir, db, community) = setup().await;
-        db.set_profile("carol", "Carol", None).await.unwrap();
+        db.set_profile("carol", "Carol", None, ShownStatus::ONLINE)
+            .await
+            .unwrap();
         let code = db
             .create_invite(&community, OWNER, None, None)
             .await
             .unwrap()
             .code;
-        let (_, event) = db.join(&code, "carol").await.unwrap();
+        let (_, event) = db.join(&code, "carol", ShownStatus::ONLINE).await.unwrap();
         assert!(
             matches!(event.unwrap().event, EventKind::MemberJoined { member } if member.name == "Carol")
         );
@@ -3205,15 +3228,18 @@ mod profiles {
         let (_dir, db, _) = setup().await;
         let long = "a".repeat(limits::MEMBER_NAME + 1);
         assert!(matches!(
-            db.set_profile("bob", &long, None).await,
+            db.set_profile("bob", &long, None, ShownStatus::ONLINE)
+                .await,
             Err(Fail::Refused(Code::Invalid, _))
         ));
         assert!(matches!(
-            db.set_profile("bob", "Bob\u{7}", None).await,
+            db.set_profile("bob", "Bob\u{7}", None, ShownStatus::ONLINE)
+                .await,
             Err(Fail::Refused(Code::Invalid, _))
         ));
         assert!(matches!(
-            db.set_profile("bob", "Bob", Some("red")).await,
+            db.set_profile("bob", "Bob", Some("red"), ShownStatus::ONLINE)
+                .await,
             Err(Fail::Refused(Code::Invalid, _))
         ));
     }
@@ -3226,8 +3252,10 @@ mod profiles {
             .await
             .unwrap()
             .code;
-        db.join(&once, "bob").await.unwrap();
-        let Err(Fail::Refused(Code::Expired, used_up)) = db.join(&once, "carol").await else {
+        db.join(&once, "bob", ShownStatus::ONLINE).await.unwrap();
+        let Err(Fail::Refused(Code::Expired, used_up)) =
+            db.join(&once, "carol", ShownStatus::ONLINE).await
+        else {
             panic!()
         };
         assert!(used_up.contains("used as many times"));
@@ -3242,7 +3270,9 @@ mod profiles {
             .unwrap()
             .code;
         db.revoke_invite(&community, &revoked, OWNER).await.unwrap();
-        let Err(Fail::Refused(Code::Expired, off)) = db.join(&revoked, "carol").await else {
+        let Err(Fail::Refused(Code::Expired, off)) =
+            db.join(&revoked, "carol", ShownStatus::ONLINE).await
+        else {
             panic!()
         };
         assert!(off.contains("turned off"));

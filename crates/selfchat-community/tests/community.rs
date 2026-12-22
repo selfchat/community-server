@@ -166,6 +166,7 @@ impl App {
         match self
             .ask(Req::Hello {
                 cert: self.cert.clone(),
+                status: None,
             })
             .await
         {
@@ -532,12 +533,25 @@ async fn signing_in_needs_this_devices_certificate() {
     app.refused(Req::MyCommunities, Code::SignInFirst).await;
     // A real certificate, but for another device.
     let other = words.identity().certify(&DeviceKey::generate(), 1);
-    app.refused(Req::Hello { cert: other }, Code::BadCert).await;
+    app.refused(
+        Req::Hello {
+            cert: other,
+            status: None,
+        },
+        Code::BadCert,
+    )
+    .await;
     // A certificate for this device signed by someone else's identity.
     let mut forged = app.cert.clone();
     forged.identity = RecoveryWords::generate().identity().id().encode();
-    app.refused(Req::Hello { cert: forged }, Code::BadCert)
-        .await;
+    app.refused(
+        Req::Hello {
+            cert: forged,
+            status: None,
+        },
+        Code::BadCert,
+    )
+    .await;
     app.sign_in().await;
     assert!(
         matches!(app.ok(Req::MyCommunities).await, Res::Communities { communities } if communities.is_empty())
@@ -1955,6 +1969,102 @@ async fn members_see_what_others_are_playing_until_they_disconnect() {
     assert_eq!(next(&mut live).await, (who, None));
 }
 
+/// Members see the status someone chose, and never that someone Invisible
+/// is here: not as they sign in, change their name, or join.
+#[tokio::test]
+async fn members_see_the_status_someone_chose() {
+    use selfchat_proto::dm::{PresenceState::*, ShownStatus};
+    let server = server().await;
+    let alice = App::new(&server).await;
+    let community = alices_community(&server, &alice).await;
+    let id = community.summary.id.clone();
+    let code = invite_code(&alice, &id, None).await;
+    let mut live = alice.subscribe(0).await;
+    let says = |state, phone| ShownStatus { state, phone };
+
+    // Bob signs in Invisible, joins and shares his name.
+    let bob = App::connect(
+        &server,
+        RecoveryWords::generate().identity(),
+        DeviceKey::generate(),
+    )
+    .await;
+    bob.ok(Req::Hello {
+        cert: bob.cert.clone(),
+        status: Some(says(Offline, false)),
+    })
+    .await;
+    bob.ok(Req::Join { code }).await;
+    bob.ok(Req::SetProfile {
+        name: "Bob".into(),
+        name_color: None,
+    })
+    .await;
+    // Before he shows himself, nothing said he was here.
+    bob.ok(Req::SetStatus {
+        status: says(Away, true),
+    })
+    .await;
+    loop {
+        match read::<LiveEvent>(&mut live).await.event {
+            EventKind::MemberJoined { member } | EventKind::MemberUpdated { member } => {
+                assert!(!member.online, "{member:?}");
+            }
+            EventKind::Presence {
+                identity,
+                online,
+                status,
+            } if identity == bob.id() => {
+                assert_eq!((online, status), (true, Some(says(Away, true))));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let bob_now = async || match alice
+        .ok(Req::Community {
+            community: id.clone(),
+        })
+        .await
+    {
+        Res::Community { community } => {
+            let m = community
+                .members
+                .into_iter()
+                .find(|m| m.identity == bob.id())
+                .unwrap();
+            (m.online, m.status)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(bob_now().await, (true, Some(says(Away, true))));
+    bob.ok(Req::SetStatus {
+        status: says(Busy, false),
+    })
+    .await;
+    assert_eq!(bob_now().await, (true, Some(says(Busy, false))));
+    bob.ok(Req::SetStatus {
+        status: says(Offline, false),
+    })
+    .await;
+    assert_eq!(bob_now().await, (false, Some(ShownStatus::OFFLINE)));
+    // Nobody who hasn't signed in can say one.
+    let stranger = App::connect(
+        &server,
+        RecoveryWords::generate().identity(),
+        DeviceKey::generate(),
+    )
+    .await;
+    stranger
+        .refused(
+            Req::SetStatus {
+                status: says(Online, false),
+            },
+            Code::SignInFirst,
+        )
+        .await;
+}
+
 /// Someone removed at the moment they join voice doesn't stay in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn someone_removed_while_joining_voice_is_not_left_in_it() {
@@ -2484,6 +2594,7 @@ async fn only_people_allowed_to_see_the_servers_version_get_it() {
     assert_eq!(again.version().await, "");
     let hello = Req::Hello {
         cert: alice.cert.clone(),
+        status: None,
     };
     match alice.ok(hello).await {
         Res::Welcome { server, .. } => assert_eq!(server.version, version),
@@ -2964,13 +3075,32 @@ async fn removing_a_device_ends_voice_and_subscriptions_and_survives_a_restart()
     let newer = words.identity().certify(&key, 6);
     let phone = App::connect(&server, words.identity(), key).await;
     phone
-        .refused(Req::Hello { cert: old.clone() }, Code::BadCert)
+        .refused(
+            Req::Hello {
+                cert: old.clone(),
+                status: None,
+            },
+            Code::BadCert,
+        )
         .await;
     assert!(matches!(
-        phone.ok(Req::Hello { cert: newer }).await,
+        phone
+            .ok(Req::Hello {
+                cert: newer,
+                status: None
+            })
+            .await,
         Res::Welcome { .. }
     ));
-    phone.refused(Req::Hello { cert: old }, Code::BadCert).await;
+    phone
+        .refused(
+            Req::Hello {
+                cert: old,
+                status: None,
+            },
+            Code::BadCert,
+        )
+        .await;
     phone.ok(repeat).await;
     phone.ok(Req::MyCommunities).await;
 }
@@ -2987,6 +3117,7 @@ async fn a_sign_in_racing_a_device_removal_cannot_stay_connected() {
     let (mut send, mut recv) = phone.conn.open_bi().await.unwrap();
     let hello = encode_frame(&Req::Hello {
         cert: phone.cert.clone(),
+        status: None,
     })
     .unwrap();
     let (_, result) = tokio::join!(

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use selfchat_proto::community::{LiveEvent, Playing};
 use selfchat_proto::community_screen::GameActivity;
+use selfchat_proto::dm::ShownStatus;
 use tokio::sync::broadcast;
 
 /// Events a slow subscriber may fall behind by before it's dropped (it
@@ -20,10 +21,27 @@ const WAIT_FOR_EARLIER: Duration = Duration::from_millis(100);
 
 pub struct Hub {
     line: Arc<Line>,
-    /// Open connections per signed-in identity.
-    online: Mutex<HashMap<String, usize>>,
+    /// Open connections per signed-in identity, and the status each says
+    /// (none from apps that don't say).
+    online: Mutex<HashMap<String, Vec<Device>>>,
     /// The games people are playing, oldest first. Never stored.
     games: Mutex<Vec<Game>>,
+}
+
+/// A connection, and the status its device says.
+type Device = (usize, Option<ShownStatus>);
+
+/// How someone shows. A device that doesn't say its status (an older app)
+/// counts as online, but only when no other device of theirs says: it
+/// mustn't give away someone who's Invisible.
+fn shown_by(devices: Option<&Vec<Device>>) -> ShownStatus {
+    let Some(devices) = devices.filter(|d| !d.is_empty()) else {
+        return ShownStatus::OFFLINE;
+    };
+    if devices.iter().all(|(_, status)| status.is_none()) {
+        return ShownStatus::ONLINE;
+    }
+    ShownStatus::of(devices.iter().filter_map(|(_, status)| *status))
 }
 
 /// Sends numbered events on in the order of their numbers. Changes made at
@@ -140,35 +158,43 @@ impl Hub {
         self.line.events.subscribe()
     }
 
-    /// A connection signed in. True if it's this person's first.
-    pub fn arrive(&self, identity: &str) -> bool {
-        let mut online = self.online.lock().expect("not poisoned");
-        let n = online.entry(identity.to_string()).or_default();
-        *n += 1;
-        *n == 1
+    /// A connection signed in, saying its device's status. True if how the
+    /// person shows is different now.
+    pub fn arrive(&self, identity: &str, conn: usize, status: Option<ShownStatus>) -> bool {
+        self.change_devices(identity, |devices| devices.push((conn, status)))
     }
 
-    /// A connection closed. True if it was this person's last.
-    pub fn depart(&self, identity: &str) -> bool {
+    /// A connection says its device's status. True if how the person shows
+    /// is different now.
+    pub fn set_status(&self, identity: &str, conn: usize, status: ShownStatus) -> bool {
+        self.change_devices(identity, |devices| {
+            // One that closed meanwhile is gone already: nothing would
+            // forget its status again.
+            if let Some(device) = devices.iter_mut().find(|(c, _)| *c == conn) {
+                device.1 = Some(status);
+            }
+        })
+    }
+
+    /// A connection closed. True if how its person shows is different now.
+    pub fn depart(&self, identity: &str, conn: usize) -> bool {
+        self.change_devices(identity, |devices| devices.retain(|(c, _)| *c != conn))
+    }
+
+    fn change_devices(&self, identity: &str, change: impl FnOnce(&mut Vec<Device>)) -> bool {
         let mut online = self.online.lock().expect("not poisoned");
-        match online.get_mut(identity) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                false
-            }
-            Some(_) => {
-                online.remove(identity);
-                true
-            }
-            None => false,
+        let before = shown_by(online.get(identity));
+        let devices = online.entry(identity.to_string()).or_default();
+        change(devices);
+        if devices.is_empty() {
+            online.remove(identity);
         }
+        shown_by(online.get(identity)) != before
     }
 
-    pub fn is_online(&self, identity: &str) -> bool {
-        self.online
-            .lock()
-            .expect("not poisoned")
-            .contains_key(identity)
+    /// How someone shows to the members of their communities.
+    pub fn shows(&self, identity: &str) -> ShownStatus {
+        shown_by(self.online.lock().expect("not poisoned").get(identity))
     }
 
     /// A device says what its person is playing in a community, or that they
@@ -307,14 +333,37 @@ mod tests {
     #[test]
     fn online_while_any_device_is_connected() {
         let hub = Hub::default();
-        assert!(hub.arrive("alice"));
-        assert!(!hub.arrive("alice"), "a second device");
-        assert!(hub.is_online("alice"));
-        assert!(!hub.depart("alice"));
-        assert!(hub.is_online("alice"));
-        assert!(hub.depart("alice"));
-        assert!(!hub.is_online("alice"));
-        assert!(!hub.depart("alice"), "already gone");
+        assert!(hub.arrive("alice", 1, None));
+        assert!(!hub.arrive("alice", 2, None), "a second device");
+        assert_eq!(hub.shows("alice"), ShownStatus::ONLINE);
+        assert!(!hub.depart("alice", 1));
+        assert_eq!(hub.shows("alice"), ShownStatus::ONLINE);
+        assert!(hub.depart("alice", 2));
+        assert_eq!(hub.shows("alice"), ShownStatus::OFFLINE);
+        assert!(!hub.depart("alice", 2), "already gone");
+        assert_eq!(hub.online_count(), 0);
+    }
+
+    #[test]
+    fn devices_make_one_status_and_invisible_stays_hidden() {
+        use selfchat_proto::dm::PresenceState::*;
+        let says = |state, phone| ShownStatus { state, phone };
+        let hub = Hub::default();
+        // Signing in Invisible tells nobody.
+        assert!(!hub.arrive("alice", 1, Some(says(Offline, false))));
+        // An older app of theirs, which can't say, doesn't give them away.
+        assert!(!hub.arrive("alice", 2, None));
+        assert_eq!(hub.shows("alice"), ShownStatus::OFFLINE);
+        // Away at the computer, then using the phone.
+        assert!(hub.set_status("alice", 1, says(Away, false)));
+        assert!(hub.arrive("alice", 3, Some(says(Online, true))));
+        assert_eq!(hub.shows("alice"), says(Online, true));
+        assert!(hub.depart("alice", 3));
+        assert_eq!(hub.shows("alice"), says(Away, false));
+        // A connection that closed can't leave a status behind.
+        hub.depart("alice", 1);
+        hub.depart("alice", 2);
+        assert!(!hub.set_status("alice", 1, says(Busy, false)));
         assert_eq!(hub.online_count(), 0);
     }
 
