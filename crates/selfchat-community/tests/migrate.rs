@@ -6,6 +6,7 @@ use std::time::Duration;
 use selfchat_community::db::{Backend, Db};
 use selfchat_community::migrate::to_postgres;
 use selfchat_proto::community::PictureKind;
+use selfchat_proto::dm::ShownStatus;
 use selfchat_proto::identity::DeviceKey;
 
 async fn fresh_postgres(admin: &str) -> String {
@@ -51,9 +52,14 @@ async fn everything_moves_to_postgres_once() {
         .await
         .unwrap()
         .code;
-    old.join(&code, "bob").await.unwrap();
-    old.set_profile("bob", "Bob Smith", None).await.unwrap();
-    let state = old.snapshot(&id, "alice", &|_| false).await.unwrap();
+    old.join(&code, "bob", ShownStatus::ONLINE).await.unwrap();
+    old.set_profile("bob", "Bob Smith", None, ShownStatus::ONLINE)
+        .await
+        .unwrap();
+    let state = old
+        .snapshot(&id, "alice", &|_| ShownStatus::OFFLINE)
+        .await
+        .unwrap();
     let general = state.channels[0].id.clone();
     // More than fit in one statement, with text a careless copy would break.
     let mut last = String::new();
@@ -105,8 +111,16 @@ async fn everything_moves_to_postgres_once() {
     assert_eq!(new.owner_tokens_waiting().await.unwrap(), 0);
     assert_eq!(new.counts().await.unwrap(), (1, 2));
     assert_eq!(
-        json(&new.snapshot(&id, "alice", &|_| false).await.unwrap()),
-        json(&old.snapshot(&id, "alice", &|_| false).await.unwrap())
+        json(
+            &new.snapshot(&id, "alice", &|_| ShownStatus::OFFLINE)
+                .await
+                .unwrap()
+        ),
+        json(
+            &old.snapshot(&id, "alice", &|_| ShownStatus::OFFLINE)
+                .await
+                .unwrap()
+        )
     );
     assert_eq!(
         json(&new.messages(&general, "bob", None, 100).await.unwrap().0),
@@ -131,7 +145,7 @@ async fn everything_moves_to_postgres_once() {
     // invite still works.
     let before = new.latest_event().await.unwrap();
     assert_eq!(before, old.latest_event().await.unwrap());
-    new.join(&code, "carol").await.unwrap();
+    new.join(&code, "carol", ShownStatus::ONLINE).await.unwrap();
     assert_eq!(new.latest_event().await.unwrap(), before + 1);
 
     // Moving again would undo what happened since.
@@ -139,7 +153,7 @@ async fn everything_moves_to_postgres_once() {
     assert!(again.to_string().contains("already holds"), "{again}");
     assert_eq!(new.counts().await.unwrap(), (1, 3));
     // The old database is as it was, and can be written to again.
-    old.join(&code, "dave").await.unwrap();
+    old.join(&code, "dave", ShownStatus::ONLINE).await.unwrap();
 }
 
 fn json(v: &impl serde::Serialize) -> serde_json::Value {

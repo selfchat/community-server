@@ -293,13 +293,14 @@ impl Db {
 mod tests {
     use std::time::Duration;
 
+    use selfchat_proto::dm::ShownStatus;
     use selfchat_proto::identity::DeviceKey;
 
-    use super::super::{Fail, Online};
+    use super::super::{Fail, Shows};
     use super::*;
 
     const OWNER: &str = "owner";
-    const NOBODY: Online = &|_| false;
+    const NOBODY: Shows = &|_| ShownStatus::OFFLINE;
 
     /// A community with Bob (who may manage emoji, by a role) and Carol
     /// (who may not).
@@ -318,8 +319,8 @@ mod tests {
             .await
             .unwrap()
             .code;
-        db.join(&code, "bob").await.unwrap();
-        db.join(&code, "carol").await.unwrap();
+        db.join(&code, "bob", ShownStatus::ONLINE).await.unwrap();
+        db.join(&code, "carol", ShownStatus::ONLINE).await.unwrap();
         let (role, _) = db
             .create_role(
                 &community,
@@ -361,7 +362,10 @@ mod tests {
         let (wave, event) = add(&db, &community, "bob", "wave").await.unwrap();
         assert!(matches!(&event.event, EventKind::EmojiChanged { emoji } if emoji.len() == 1));
         add(&db, &community, OWNER, "arrow_2").await.unwrap();
-        let state = db.snapshot(&community, "carol", &|_| false).await.unwrap();
+        let state = db
+            .snapshot(&community, "carol", &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         let names: Vec<_> = state.emoji.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["arrow_2", "wave"]);
 
@@ -467,7 +471,10 @@ mod tests {
             refused(add(&db, &community, OWNER, "one_more").await),
             Code::Invalid
         );
-        let state = db.snapshot(&community, OWNER, &|_| false).await.unwrap();
+        let state = db
+            .snapshot(&community, OWNER, &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         assert_eq!(state.emoji.len(), limits::EMOJI);
     }
 

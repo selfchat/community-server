@@ -11,7 +11,7 @@ use selfchat_proto::community::{
     InvitePreview, LiveEvent, Permission, PictureKind, ServerInfo,
 };
 use selfchat_proto::device_removal::{DeviceRemoval, MAX_DEVICE_REMOVALS};
-use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len};
+use selfchat_proto::dm::{decode_frame_body, encode_frame, frame_len, PresenceState};
 use selfchat_proto::identity::DeviceCert;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -49,6 +49,7 @@ const FEATURES: &[&str] = &[
     "deleteCommunity",
     "linkPreviews",
     "deviceRemovals",
+    "statuses",
 ];
 
 /// Everything connections share.
@@ -234,8 +235,8 @@ pub async fn connection(conn: Connection, server: Arc<Server>) {
     }
     stopped_playing(&server, &conn);
     if let Some(identity) = session.identity.get() {
-        if server.hub.depart(identity) {
-            presence(&server, identity, false).await;
+        if server.hub.depart(identity, conn.stable_id()) {
+            presence(&server, identity).await;
         }
     }
 }
@@ -551,7 +552,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 .info(session.identity.get().map(String::as_str))
                 .await?,
         },
-        Req::Hello { cert } => {
+        Req::Hello { cert, status } => {
             limit(server, &session.device, Action::SignIn)?;
             let names_this_device =
                 cert.device_id().map(|d| d.encode()) == Some(session.device.clone());
@@ -584,7 +585,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                 let identity = cert.identity.clone();
                 if session.identity.set(identity.clone()).is_ok() {
                     devices.insert(session.conn.stable_id(), (cert, session.conn.clone()));
-                    let arrived = hub.arrive(&identity);
+                    let arrived = hub.arrive(&identity, session.conn.stable_id(), status);
                     (identity, arrived)
                 } else {
                     if signed_in(session)? != identity {
@@ -599,11 +600,13 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                             *current = cert;
                         }
                     }
-                    (identity, false)
+                    let changed = status
+                        .is_some_and(|s| hub.set_status(&identity, session.conn.stable_id(), s));
+                    (identity, changed)
                 }
             };
             if arrived {
-                presence(server, &identity, true).await;
+                presence(server, &identity).await;
             }
             Res::Welcome {
                 server: server.info(Some(&identity)).await?,
@@ -638,7 +641,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         Req::Join { code } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Invite)?;
-            let (community, event) = db.join(&code, me).await?;
+            let (community, event) = db.join(&code, me, hub.shows(me)).await?;
             hub.publish_all(event);
             Res::Community {
                 community: snapshot(server, &community, me).await?,
@@ -647,7 +650,18 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         Req::SetProfile { name, name_color } => {
             let me = signed_in(session)?;
             limit(server, me, Action::Profile)?;
-            hub.publish_all(db.set_profile(me, &name, name_color.as_deref()).await?);
+            hub.publish_all(
+                db.set_profile(me, &name, name_color.as_deref(), hub.shows(me))
+                    .await?,
+            );
+            Res::Ok
+        }
+        Req::SetStatus { status } => {
+            let me = signed_in(session)?;
+            limit(server, me, Action::Status)?;
+            if hub.set_status(me, session.conn.stable_id(), status) {
+                presence(server, me).await;
+            }
             Res::Ok
         }
         Req::SetGame { community, game } => {
@@ -1124,7 +1138,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
                     color.as_deref(),
                     listed,
                     permissions.as_deref(),
-                    &|i| hub.is_online(i),
+                    &|i| hub.shows(i),
                 )
                 .await?;
             hub.publish_all(events);
@@ -1132,10 +1146,8 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         }
         Req::DeleteRole { community, role } => {
             hub.publish_all(
-                db.delete_role(&community, &role, signed_in(session)?, &|i| {
-                    hub.is_online(i)
-                })
-                .await?,
+                db.delete_role(&community, &role, signed_in(session)?, &|i| hub.shows(i))
+                    .await?,
             );
             Res::Ok
         }
@@ -1153,7 +1165,7 @@ async fn answer(req: Req, server: &Server, session: &Session) -> Outcome<Res> {
         } => {
             hub.publish(
                 db.set_member_roles(&community, signed_in(session)?, &identity, &roles, &|i| {
-                    hub.is_online(i)
+                    hub.shows(i)
                 })
                 .await?,
             );
@@ -1277,7 +1289,7 @@ async fn snapshot(
 ) -> Outcome<selfchat_proto::community::CommunityState> {
     let mut state = server
         .db
-        .snapshot(community, me, &|i| server.hub.is_online(i))
+        .snapshot(community, me, &|i| server.hub.shows(i))
         .await?;
     state.voice = server.voice.members_of(community);
     // Only who's in the voice channels they can see.
@@ -1307,12 +1319,14 @@ fn stopped_playing(server: &Server, conn: &Connection) {
     server.hub.publish_all(gone.into_iter().map(playing));
 }
 
-/// Tells someone's communities they came online or went offline.
-async fn presence(server: &Server, identity: &str, online: bool) {
+/// Tells someone's communities how they show now.
+async fn presence(server: &Server, identity: &str) {
     let Ok(communities) = server.db.communities_of(identity).await else {
         return;
     };
     let at = now_ms();
+    // Read last, so two changes at once both end with the newest.
+    let shown = server.hub.shows(identity);
     for community in communities {
         server.hub.publish(LiveEvent {
             id: 0,
@@ -1320,7 +1334,8 @@ async fn presence(server: &Server, identity: &str, online: bool) {
             at,
             event: EventKind::Presence {
                 identity: identity.into(),
-                online,
+                online: shown.state != PresenceState::Offline,
+                status: Some(shown),
             },
         });
     }
@@ -1586,6 +1601,8 @@ enum Action {
     Profile,
     /// Saying which game you're playing, once per community.
     Game,
+    /// Saying your status.
+    Status,
     /// Reporting messages and people.
     Report,
     /// Searching messages.
@@ -1602,6 +1619,7 @@ impl Action {
             Action::Voice => 60,
             Action::Profile => 20,
             Action::Game => 240,
+            Action::Status => 60,
             Action::Report => 10,
             Action::Search => 60,
         }

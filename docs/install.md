@@ -24,7 +24,7 @@ It's a separate program from the mailbox server. Both can run on one machine.
 ## Update
 
 Run the same command again. The server's key and communities stay. To pick a
-version, put `SELFCHAT_VERSION=0.8.0` before `sh`.
+version, put `SELFCHAT_VERSION=0.9.0` before `sh`.
 
 ## Look after it
 

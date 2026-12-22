@@ -174,6 +174,7 @@ mod tests {
     use std::time::Duration;
 
     use selfchat_proto::community::{ChannelKind, OverrideTarget, Permission, EVERYONE};
+    use selfchat_proto::dm::ShownStatus;
     use selfchat_proto::identity::DeviceKey;
 
     use super::super::Fail;
@@ -198,9 +199,9 @@ mod tests {
             .await
             .unwrap()
             .code;
-        db.join(&code, "bob").await.unwrap();
+        db.join(&code, "bob", ShownStatus::ONLINE).await.unwrap();
         let general = db
-            .snapshot(&community, OWNER, &|_| false)
+            .snapshot(&community, OWNER, &|_| ShownStatus::OFFLINE)
             .await
             .unwrap()
             .channels[0]

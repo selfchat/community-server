@@ -8,6 +8,7 @@ use selfchat_proto::community::{
     EventKind, LiveEvent, ModeratorAction, OverrideTarget, Permission, PermissionOverride, Report,
     EVERYONE,
 };
+use selfchat_proto::dm::ShownStatus;
 use sqlx::{Acquire, AnyConnection};
 
 use super::moderation::log;
@@ -19,8 +20,8 @@ use crate::access::{self, require, Access, At};
 use crate::db::Db;
 use crate::now;
 
-/// Whether someone's online, to fill in members in events.
-pub type Online<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+/// How someone shows, to fill in members in events.
+pub type Shows<'a> = &'a (dyn Fn(&str) -> ShownStatus + Sync);
 
 /// A role's colour ([`valid_role_color`]); none or `""` for no colour.
 fn clean_color(color: Option<&str>) -> Outcome<Option<String>> {
@@ -122,12 +123,12 @@ async fn members_changed(
     conn: &mut AnyConnection,
     community: &str,
     who: &[String],
-    online: Online<'_>,
+    shows: Shows<'_>,
 ) -> Outcome<Vec<LiveEvent>> {
     let mut events = vec![];
     for identity in who {
         sync_tier(conn, community, identity).await?;
-        if let Some(member) = one_member_in(conn, community, identity, online(identity)).await? {
+        if let Some(member) = one_member_in(conn, community, identity, shows(identity)).await? {
             events.push(record(conn, community, EventKind::MemberUpdated { member }).await?);
         }
     }
@@ -238,7 +239,7 @@ impl Db {
         color: Option<&str>,
         listed: Option<bool>,
         permissions: Option<&[Permission]>,
-        online: Online<'_>,
+        shows: Shows<'_>,
     ) -> Outcome<(CommunityRole, Vec<LiveEvent>)> {
         let name = name.map(|n| clean_name(n, "role")).transpose()?;
         let color = color.map(|c| clean_color(Some(c))).transpose()?;
@@ -306,7 +307,7 @@ impl Db {
         // moderators to apps from before roles.
         if permissions.is_some() && role != EVERYONE {
             let who = holders(conn, community, role).await?;
-            events.extend(members_changed(conn, community, &who, online).await?);
+            events.extend(members_changed(conn, community, &who, shows).await?);
         }
         tx.commit().await?;
         Ok((updated, events))
@@ -318,7 +319,7 @@ impl Db {
         community: &str,
         role: &str,
         by: &str,
-        online: Online<'_>,
+        shows: Shows<'_>,
     ) -> Outcome<Vec<LiveEvent>> {
         if role == EVERYONE {
             return refuse(Code::Invalid, "Everyone can't be deleted.");
@@ -353,7 +354,7 @@ impl Db {
             .execute(&mut *conn)
             .await?;
         let mut events = vec![roles_changed(conn, community).await?];
-        events.extend(members_changed(conn, community, &who, online).await?);
+        events.extend(members_changed(conn, community, &who, shows).await?);
         tx.commit().await?;
         Ok(events)
     }
@@ -416,7 +417,7 @@ impl Db {
         by: &str,
         identity: &str,
         roles: &[String],
-        online: Online<'_>,
+        shows: Shows<'_>,
     ) -> Outcome<LiveEvent> {
         let mut tx = self.change().await?;
         let conn = tx.acquire().await?;
@@ -481,7 +482,7 @@ impl Db {
             };
             log(conn, community, by, action).await?;
         }
-        let mut events = members_changed(conn, community, &[identity.to_string()], online).await?;
+        let mut events = members_changed(conn, community, &[identity.to_string()], shows).await?;
         tx.commit().await?;
         match events.pop() {
             Some(event) => Ok(event),
@@ -866,10 +867,10 @@ mod tests {
             .await
             .unwrap()
             .code;
-        db.join(&code, "bob").await.unwrap();
-        db.join(&code, "carol").await.unwrap();
+        db.join(&code, "bob", ShownStatus::ONLINE).await.unwrap();
+        db.join(&code, "carol", ShownStatus::ONLINE).await.unwrap();
         let channel = db
-            .snapshot(&community, OWNER, &|_| false)
+            .snapshot(&community, OWNER, &|_| ShownStatus::OFFLINE)
             .await
             .unwrap()
             .channels[0]
@@ -885,12 +886,15 @@ mod tests {
         }
     }
 
-    const NOBODY: Online = &|_| false;
+    const NOBODY: Shows = &|_| ShownStatus::OFFLINE;
 
     #[tokio::test]
     async fn a_new_community_has_everyone_and_moderators() {
         let (_dir, db, community, _) = setup().await;
-        let state = db.snapshot(&community, "bob", &|_| false).await.unwrap();
+        let state = db
+            .snapshot(&community, "bob", &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         let ids: Vec<&str> = state.roles.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["moderators", EVERYONE], "highest first");
         assert_eq!(state.owner, OWNER);
@@ -1014,7 +1018,10 @@ mod tests {
         .unwrap();
 
         // Roles at or above his own keep their places.
-        let state = db.snapshot(&community, OWNER, &|_| false).await.unwrap();
+        let state = db
+            .snapshot(&community, OWNER, &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         let mut order: Vec<String> = state
             .roles
             .iter()
@@ -1032,7 +1039,10 @@ mod tests {
         db.delete_role(&community, &greeters.id, OWNER, NOBODY)
             .await
             .unwrap();
-        let state = db.snapshot(&community, OWNER, &|_| false).await.unwrap();
+        let state = db
+            .snapshot(&community, OWNER, &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         let carol = state
             .members
             .iter()
@@ -1192,7 +1202,10 @@ mod tests {
         .await
         .unwrap();
 
-        let bob = db.snapshot(&community, "bob", &|_| false).await.unwrap();
+        let bob = db
+            .snapshot(&community, "bob", &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         assert!(
             bob.channels.iter().all(|c| c.id != channel),
             "hidden from Bob"
@@ -1201,7 +1214,10 @@ mod tests {
             refused(db.send(&channel, "bob", "hi", "n1", None, &[], &[]).await),
             Code::NotFound
         );
-        let carol = db.snapshot(&community, "carol", &|_| false).await.unwrap();
+        let carol = db
+            .snapshot(&community, "carol", &|_| ShownStatus::OFFLINE)
+            .await
+            .unwrap();
         let seen = carol.channels.iter().find(|c| c.id == channel).unwrap();
         assert!(!seen.follows_category);
         db.send(&channel, "carol", "hi", "n2", None, &[], &[])
