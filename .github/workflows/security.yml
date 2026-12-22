@@ -34,7 +34,7 @@ jobs:
           toolchain: stable
       # RustSec advisories for everything in Cargo.lock. Allowed advisories,
       # each with a reason and an issue, are in .cargo/audit.toml.
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22
       - run: cargo audit
