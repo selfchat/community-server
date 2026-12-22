@@ -108,6 +108,7 @@ code that needs it.
 | **message** | One thing sent in a chat: text, files, or both. | `Message` | post, chat (for one message) |
 | **file** | Anything attached to a message, pictures included. | `attachment`, `blob` (stored bytes) | attachment (on screen), media, upload |
 | **link preview** | The card, picture or player a message shows for its first link, made by the sender's device. | `Embed`, `embed` (wire) | embed (on screen), unfurl, link card |
+| **message link** | A link to one message, or (**Copy picture link**, **Copy video link**, **Copy file link**) to one of its files. Only people already in that chat or channel can open it. | `selfchat://message/…`, `MessageLink` | permalink, jump link, media link |
 | **reaction**, **reply**, **forward**, **pin**, **edit** | What you can do to a message. | same words | react-to, quote, share (for forward) |
 | **delete for everyone**, **delete for me** | Deleting a message. | `delete_for_everyone`, `delete_for_me` | unsend, retract, remove (for messages) |
 | **clear** | Deleting a chat's messages from this device only. | `clear_chat` | wipe, empty, purge |
