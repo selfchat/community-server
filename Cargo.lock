@@ -2977,7 +2977,7 @@ checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 
 [[package]]
 name = "selfchat-community"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3003,7 +3003,7 @@ dependencies = [
 [[package]]
 name = "selfchat-proto"
 version = "0.46.0"
-source = "git+https://github.com/selfchat/proto?rev=ea0d179c12e883737e99b36c60f0de7b9fda53c7#ea0d179c12e883737e99b36c60f0de7b9fda53c7"
+source = "git+https://github.com/selfchat/proto?tag=v0.46.0#e7153b175b3aaf351823b78805fa809b2b9a93a9"
 dependencies = [
  "base64 0.22.1",
  "bip39",
